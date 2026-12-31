@@ -409,26 +409,35 @@ export function DiagnosticCard({
   );
 
   const inferForAuditEvent = (event: AuditHistoryEvent) => {
-    const syntheticRound: VerificationRoundRecord | null =
-      event.eventType === "initial_observed" && !event.inProgress
-        ? null
-        : {
-            roundNumber: event.roundNumber,
-            startedAt: event.apiUpdatedMs ?? event.observedAt,
-            endedAt: event.inProgress ? null : event.apiUpdatedMs ?? event.observedAt,
-            durationMs: event.reviewDurationMs,
-            fromStep: event.prevStep ?? event.currentStep,
-            toStep: event.inProgress ? null : event.currentStep,
-            inProgress: Boolean(event.inProgress),
-            sawDocUpload: event.sawDocUpload,
-            rejectionReasons: event.rejectionReasons,
-            errorIds: event.errorIds,
-          };
+    // Non-review baseline events (e.g. initial observation at collectStudentPersonalInfo)
+    // must NOT inherit later rounds' review inference!
+    if (
+      event.eventType === "initial_observed" &&
+      !event.inProgress &&
+      event.currentStep !== "pending" &&
+      event.currentStep !== "success" &&
+      event.currentStep !== "error"
+    ) {
+      return null;
+    }
+
+    const syntheticRound: VerificationRoundRecord = {
+      roundNumber: event.roundNumber,
+      startedAt: event.apiUpdatedMs ?? event.observedAt,
+      endedAt: event.inProgress ? null : event.apiUpdatedMs ?? event.observedAt,
+      durationMs: event.reviewDurationMs,
+      fromStep: event.prevStep ?? event.currentStep,
+      toStep: event.inProgress ? null : event.currentStep,
+      inProgress: Boolean(event.inProgress),
+      sawDocUpload: event.sawDocUpload,
+      rejectionReasons: event.rejectionReasons,
+      errorIds: event.errorIds,
+    };
 
     return inferReviewMode(syntheticRound, event.rawPayload, {
       nowMs,
-      snapshots,
-      rounds,
+      snapshots: [],
+      rounds: [],
       firstTrackedAt,
     });
   };
@@ -556,10 +565,13 @@ export function DiagnosticCard({
               <span className="font-semibold text-zinc-700 dark:text-zinc-200">
                 认证进度条与各步耗时
               </span>
-              {stepTimings.totalApiSpanMs !== null && (
+              {stepTimings.totalElapsedSinceCreatedMs !== null && (
                 <span className="inline-flex items-center gap-1 rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-mono text-[11px] font-semibold text-indigo-700 tabular-nums dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300">
                   <Clock className="h-3 w-3" />
-                  <span>官方总耗时：{formatCompactDuration(stepTimings.totalApiSpanMs)}</span>
+                  <span>
+                    {isTerminalStep ? "官方总耗时：" : "建单至今："}
+                    {formatCompactDuration(stepTimings.totalElapsedSinceCreatedMs)}
+                  </span>
                 </span>
               )}
               {stepTimings.totalReviewMs !== null && (
@@ -833,11 +845,12 @@ export function DiagnosticCard({
                 <dt className="text-zinc-500 dark:text-zinc-400">预计审核时长</dt>
                 <dd className="flex items-center gap-1.5 font-medium text-zinc-900 dark:text-zinc-100">
                   <span>{estimatedText ?? "接口未返回"}</span>
-                  {data?.estimatedReviewTime && (
-                    <span className="rounded bg-zinc-200/80 px-1.5 py-0.5 font-mono text-[11px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">
-                      {String(data.estimatedReviewTime)}
-                    </span>
-                  )}
+                  {data?.estimatedReviewTime &&
+                    estimatedText !== String(data.estimatedReviewTime) && (
+                      <span className="rounded bg-zinc-200/80 px-1.5 py-0.5 font-mono text-[11px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">
+                        {String(data.estimatedReviewTime)}
+                      </span>
+                    )}
                 </dd>
               </div>
 
@@ -873,7 +886,11 @@ export function DiagnosticCard({
 
               {stepTimings.totalApiSpanMs !== null && (
                 <div className="flex items-center justify-between gap-2">
-                  <dt className="text-zinc-500 dark:text-zinc-400">官方总耗时 (created→updated)</dt>
+                  <dt className="text-zinc-500 dark:text-zinc-400">
+                    {isTerminalStep
+                      ? "官方总耗时 (created→updated)"
+                      : "建单至上次变更 (created→updated)"}
+                  </dt>
                   <dd className="font-mono font-semibold text-emerald-700 tabular-nums dark:text-emerald-400">
                     {formatCompactDuration(stepTimings.totalApiSpanMs)}
                   </dd>
@@ -1200,10 +1217,16 @@ export function DiagnosticCard({
                           )}
                         </div>
 
-                        <ReviewModeBadge inference={eventInference} variant="round" />
+                        {eventInference ? (
+                          <ReviewModeBadge inference={eventInference} variant="round" />
+                        ) : (
+                          <span className="rounded-full border border-zinc-200 bg-zinc-100 px-2.5 py-0.5 text-[11px] font-medium text-zinc-500 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-400">
+                            尚未进入审核
+                          </span>
+                        )}
                       </div>
 
-                      {/* Row 2: Official updated timestamp & round duration */}
+                      {/* Row 2: Official updated timestamp & source */}
                       <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-zinc-500 dark:text-zinc-400">
                         <span>
                           官方 updated：
@@ -1218,21 +1241,25 @@ export function DiagnosticCard({
                           </span>
                         </span>
                         {liveElapsed !== null && (
-                          <span className="font-mono font-semibold text-indigo-600 tabular-nums dark:text-indigo-400">
-                            耗时 {formatCompactDuration(liveElapsed)}
+                          <span className="text-[10px] text-zinc-400 dark:text-zinc-500">
+                            计时基准：
                             {event.durationSource === "api_updated"
-                              ? "（官方时间差）"
+                              ? "官方时间差"
                               : event.inProgress
-                              ? "（进行中）"
-                              : "（本地观测）"}
+                              ? event.apiUpdatedMs
+                                ? "官方 updated 实时计时"
+                                : "本地实时计时"
+                              : "本地观测差"}
                           </span>
                         )}
                       </div>
 
                       {/* Row 3: Review inference basis */}
-                      <p className="mt-1.5 text-[11px] text-zinc-600 dark:text-zinc-300">
-                        研判依据：{eventInference.reason}
-                      </p>
+                      {eventInference && (
+                        <p className="mt-1.5 text-[11px] text-zinc-600 dark:text-zinc-300">
+                          研判依据：{eventInference.reason}
+                        </p>
+                      )}
 
                       {/* Row 4: Captured rejectionReasons / errorIds pills with Chinese translation + advice */}
                       {combinedCodes.length > 0 && (

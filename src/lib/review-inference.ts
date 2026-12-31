@@ -42,6 +42,31 @@ export function parseEstimatedReviewMinutes(
   const raw = String(value).trim();
   if (!raw) return null;
 
+  const upperKey = raw.toUpperCase().replace(/[\s-]+/g, "_");
+  const PHRASE_MINUTES: Record<string, number> = {
+    INSTANT: 0.2,
+    IMMEDIATE: 0.2,
+    A_FEW_SECONDS: 0.5,
+    FEW_SECONDS: 0.5,
+    UNDER_A_MINUTE: 1,
+    ONE_MINUTE: 1,
+    A_FEW_MINUTES: 5,
+    FEW_MINUTES: 5,
+    SEVERAL_MINUTES: 8,
+    UNDER_20_MINUTES: 20,
+    LESS_THAN_20_MINUTES: 20,
+    AN_HOUR: 60,
+    ONE_HOUR: 60,
+    A_FEW_HOURS: 180,
+    FEW_HOURS: 180,
+    SEVERAL_HOURS: 240,
+    ONE_DAY: 1440,
+    A_DAY: 1440,
+    TWO_DAYS: 2880,
+    A_FEW_DAYS: 2880,
+  };
+  if (PHRASE_MINUTES[upperKey] !== undefined) return PHRASE_MINUTES[upperKey];
+
   // Enum format: 20_MIN, 48_HOURS, 1_DAY, 30_SEC
   const enumMatch = raw.match(
     /^(\d+(?:\.\d+)?)[\s_-]*(SEC|SECOND|SECONDS|MIN|MINS|MINUTE|MINUTES|HR|HRS|HOUR|HOURS|DAY|DAYS)$/i
@@ -486,6 +511,7 @@ export interface VerificationTimingBreakdown {
   totalReviewMs: number | null;
   totalUserWaitMs: number | null;
   totalApiSpanMs: number | null;
+  totalElapsedSinceCreatedMs: number | null;
   totalTrackedMs: number | null;
 }
 
@@ -519,6 +545,13 @@ export function computeStepTimings(
   const totalApiSpanMs =
     createdMs !== null && updatedMs !== null && updatedMs >= createdMs
       ? updatedMs - createdMs
+      : null;
+
+  const totalElapsedSinceCreatedMs =
+    createdMs !== null && nowMs >= createdMs
+      ? isTerminal && totalApiSpanMs !== null
+        ? totalApiSpanMs
+        : nowMs - createdMs
       : null;
 
   const totalTrackedMs =
@@ -709,6 +742,7 @@ export function computeStepTimings(
     totalReviewMs,
     totalUserWaitMs,
     totalApiSpanMs,
+    totalElapsedSinceCreatedMs,
     totalTrackedMs,
   };
 }

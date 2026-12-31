@@ -290,6 +290,32 @@ export function formatReviewTime(value: string | number | null | undefined): str
   const raw = String(value).trim();
   if (!raw) return null;
 
+  // Named phrase enums returned by SheerID (e.g. A_FEW_MINUTES, INSTANT, A_FEW_HOURS)
+  const upperKey = raw.toUpperCase().replace(/[\s-]+/g, "_");
+  const PHRASE_MAP: Record<string, string> = {
+    INSTANT: "实时（数秒内）",
+    IMMEDIATE: "实时（数秒内）",
+    A_FEW_SECONDS: "预计几秒内",
+    FEW_SECONDS: "预计几秒内",
+    UNDER_A_MINUTE: "预计 1 分钟内",
+    ONE_MINUTE: "预计 1 分钟内",
+    A_FEW_MINUTES: "预计几分钟内",
+    FEW_MINUTES: "预计几分钟内",
+    SEVERAL_MINUTES: "预计数分钟内",
+    UNDER_20_MINUTES: "预计 20 分钟内",
+    LESS_THAN_20_MINUTES: "预计 20 分钟内",
+    AN_HOUR: "预计 1 小时内",
+    ONE_HOUR: "预计 1 小时内",
+    A_FEW_HOURS: "预计数小时内",
+    FEW_HOURS: "预计数小时内",
+    SEVERAL_HOURS: "预计数小时内",
+    ONE_DAY: "预计 1 天内",
+    A_DAY: "预计 1 天内",
+    A_FEW_DAYS: "预计数天内",
+    TWO_DAYS: "预计 2 天内",
+  };
+  if (PHRASE_MAP[upperKey]) return PHRASE_MAP[upperKey];
+
   // Match enum tokens like 20_MIN, 48_HOURS, 1_DAY, 30_SEC
   const enumMatch = raw.match(/^(\d+(?:\.\d+)?)[\s_-]*(SEC|SECOND|SECONDS|MIN|MINS|MINUTE|MINUTES|HR|HRS|HOUR|HOURS|DAY|DAYS)$/i);
   if (enumMatch) {
