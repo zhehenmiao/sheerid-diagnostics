@@ -24,7 +24,40 @@ npm run dev
 
 浏览器访问 `http://localhost:3000`。
 
-## 一键部署到 Vercel
+## 自建服务器部署（配合 Cloudflare 域名）
+
+本项目已配置 `output: "standalone"` 及多阶段 `Dockerfile`、`docker-compose.yml`，支持在任意 Linux 服务器一键启动：
+
+### 1. Docker Compose 一键启动（推荐）
+
+```bash
+git clone https://github.com/zhehenmiao/sheerid-diagnostics.git
+cd sheerid-diagnostics
+docker compose up -d --build
+```
+
+默认监听本机 `127.0.0.1:3000`（如需直接暴露外网端口可改 `docker-compose.yml` 为 `"3000:3000"`）。
+
+### 2. Node.js + PM2 直接运行（无 Docker）
+
+```bash
+git clone https://github.com/zhehenmiao/sheerid-diagnostics.git
+cd sheerid-diagnostics
+npm ci
+npm run build
+pm2 start npm --name sheerid-diagnostics -- start -- -H 127.0.0.1 -p 3000
+```
+
+### 3. 绑定 Cloudflare 域名（二选一）
+
+- **方案 A（推荐）：Cloudflare Tunnel (`cloudflared`)**
+  无需开放服务器端口、无需配置 Nginx 与 SSL 证书，直接在 Cloudflare Zero Trust -> Networks -> Tunnels 中将你的子域名（如 `sheerid.example.com`）转发至 `http://127.0.0.1:3000`。
+- **方案 B：Nginx / Caddy 反向代理 + Cloudflare DNS（开启代理小黄云）**
+  将域名 A 记录指向服务器 IP，Nginx 反代到 `http://127.0.0.1:3000`，Cloudflare SSL/TLS 建议使用 `Full (strict)`（配合 CF Origin Certificate）。
+
+> **注意**：若在 Cloudflare 配置了全站缓存规则（Cache Everything），请为 `/api/*` 添加 **Bypass Cache** 规则，避免缓存实时查询接口响应。
+
+## 一键部署到 Vercel（可选）
 
 [![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2Fzhehenmiao%2Fsheerid-diagnostics)
 
