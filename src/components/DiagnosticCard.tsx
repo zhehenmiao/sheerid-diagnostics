@@ -26,6 +26,7 @@ import {
   XCircle,
 } from "lucide-react";
 import {
+  computeStepTimings,
   formatCompactDuration,
   inferReviewMode,
 } from "@/lib/review-inference";
@@ -171,6 +172,11 @@ export function DiagnosticCard({
       firstTrackedAt,
     });
   }, [data, nowMs, snapshots, rounds, firstTrackedAt]);
+
+  const stepTimings = useMemo(
+    () => computeStepTimings(auditHistory, rounds, data, { nowMs, firstTrackedAt }),
+    [auditHistory, rounds, data, nowMs, firstTrackedAt]
+  );
 
   // Normalize rejectionReasons (including docUploadRejectionReasons) and errorIds
   const diagnosticItems = useMemo(() => {
@@ -543,11 +549,27 @@ export function DiagnosticCard({
           </div>
         )}
 
-        {/* Step Timeline */}
-        <div className="space-y-2.5">
-          <div className="flex items-center justify-between text-xs text-zinc-500 dark:text-zinc-400">
-            <span className="font-medium text-zinc-700 dark:text-zinc-300">认证进度条（Step Timeline）</span>
-            <span>{stepInfo.description}</span>
+        {/* Step Timeline with Per-Step & Review Durations */}
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-500 dark:text-zinc-400">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-semibold text-zinc-700 dark:text-zinc-200">
+                认证进度条与各步耗时
+              </span>
+              {stepTimings.totalApiSpanMs !== null && (
+                <span className="inline-flex items-center gap-1 rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-mono text-[11px] font-semibold text-indigo-700 tabular-nums dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300">
+                  <Clock className="h-3 w-3" />
+                  <span>官方总耗时：{formatCompactDuration(stepTimings.totalApiSpanMs)}</span>
+                </span>
+              )}
+              {stepTimings.totalReviewMs !== null && (
+                <span className="inline-flex items-center gap-1 rounded-full border border-purple-200 bg-purple-50 px-2 py-0.5 font-mono text-[11px] font-semibold text-purple-700 tabular-nums dark:border-purple-500/30 dark:bg-purple-500/15 dark:text-purple-300">
+                  <Timer className="h-3 w-3" />
+                  <span>累计审核：{formatCompactDuration(stepTimings.totalReviewMs)}</span>
+                </span>
+              )}
+            </div>
+            <span className="text-[11px]">{stepInfo.description}</span>
           </div>
 
           <div className="grid grid-cols-5 gap-2">
@@ -555,6 +577,8 @@ export function DiagnosticCard({
               const isCompleted = !isErrorState && activeOrder > idx;
               const isCurrent = !isErrorState && activeOrder === idx;
               const isTerminalSuccess = !isErrorState && currentStep === "success" && idx === 4;
+              const bucket = stepTimings.stepBuckets[idx];
+              const isReviewStep = idx === 3;
 
               return (
                 <div key={milestone.key} className="space-y-1.5">
@@ -573,8 +597,8 @@ export function DiagnosticCard({
                         : "bg-zinc-200 dark:bg-zinc-800"
                     }`}
                   />
-                  <div className="flex items-center gap-1 text-[11px] leading-tight">
-                    <span
+                  <div className="space-y-1 text-[11px] leading-tight">
+                    <div
                       className={`font-medium ${
                         isCurrent
                           ? "text-zinc-900 dark:text-zinc-100"
@@ -584,12 +608,102 @@ export function DiagnosticCard({
                       }`}
                     >
                       {idx + 1}. {milestone.label}
-                    </span>
+                    </div>
+
+                    {/* Per-step elapsed time badge */}
+                    <div className="min-h-[18px]">
+                      {bucket && bucket.durationMs !== null ? (
+                        <span
+                          title={
+                            bucket.source === "api_updated"
+                              ? "基于官方 updated 时间差计算"
+                              : "基于本地轮询观测时长计算"
+                          }
+                          className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums ${
+                            isReviewStep
+                              ? "border border-purple-200 bg-purple-50 text-purple-700 dark:border-purple-500/35 dark:bg-purple-500/15 dark:text-purple-300"
+                              : bucket.isLive
+                              ? "border border-indigo-200 bg-indigo-50 text-indigo-700 dark:border-indigo-500/35 dark:bg-indigo-500/15 dark:text-indigo-300"
+                              : "bg-zinc-100 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300"
+                          }`}
+                        >
+                          {bucket.isLive && (
+                            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-current" />
+                          )}
+                          <span>
+                            {isReviewStep
+                              ? `审 ${formatCompactDuration(bucket.durationMs)}`
+                              : formatCompactDuration(bucket.durationMs)}
+                          </span>
+                        </span>
+                      ) : bucket?.skipped ? (
+                        <span className="text-[10px] text-zinc-400 dark:text-zinc-600">
+                          已跳过
+                        </span>
+                      ) : (
+                        <span className="font-mono text-[10px] text-zinc-300 dark:text-zinc-700">
+                          —
+                        </span>
+                      )}
+                    </div>
                   </div>
                 </div>
               );
             })}
           </div>
+
+          {/* Highlighted Per-Round Review Duration Breakdown Strip */}
+          {(stepTimings.reviewRounds.length > 0 || stepTimings.totalApiSpanMs !== null) && (
+            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-zinc-200/80 bg-zinc-50/80 px-3 py-2 text-[11px] dark:border-zinc-800 dark:bg-zinc-950/40">
+              <span className="font-semibold text-zinc-600 dark:text-zinc-300">
+                审核耗时明细：
+              </span>
+
+              {stepTimings.reviewRounds.length > 0 ? (
+                stepTimings.reviewRounds.map((rr) => {
+                  const chipTone =
+                    rr.outcomeTone === "success"
+                      ? "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300"
+                      : rr.outcomeTone === "warning"
+                      ? "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300"
+                      : rr.outcomeTone === "danger"
+                      ? "border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300"
+                      : "border-indigo-200 bg-indigo-50 text-indigo-700 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300";
+
+                  return (
+                    <span
+                      key={rr.roundNumber}
+                      className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-mono font-semibold tabular-nums ${chipTone}`}
+                    >
+                      {rr.inProgress && (
+                        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-current" />
+                      )}
+                      <span>
+                        第 {rr.roundNumber} 轮审核：{formatCompactDuration(rr.durationMs)}
+                      </span>
+                      <span className="font-sans text-[10px] font-medium opacity-85">
+                        ({rr.outcomeLabel})
+                      </span>
+                    </span>
+                  );
+                })
+              ) : (
+                <span className="text-zinc-500 dark:text-zinc-400">
+                  事后查询无单轮过程快照 · 全流程官方耗时{" "}
+                  <strong className="font-mono text-zinc-800 dark:text-zinc-200">
+                    {formatCompactDuration(stepTimings.totalApiSpanMs)}
+                  </strong>
+                  （created → updated）
+                </span>
+              )}
+
+              {stepTimings.totalUserWaitMs !== null && stepTimings.reviewRounds.length > 0 && (
+                <span className="ml-auto font-mono text-[10px] text-zinc-500 dark:text-zinc-400">
+                  填写/补件停留：{formatCompactDuration(stepTimings.totalUserWaitMs)}
+                </span>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Review Mode Heuristic Summary (Non-official inference) */}
@@ -743,6 +857,15 @@ export function DiagnosticCard({
                 <div className="flex items-center justify-between gap-2">
                   <dt className="text-zinc-500 dark:text-zinc-400">最近更新时间</dt>
                   <dd className="font-mono text-zinc-800 dark:text-zinc-200">{updatedFormatted}</dd>
+                </div>
+              )}
+
+              {stepTimings.totalApiSpanMs !== null && (
+                <div className="flex items-center justify-between gap-2">
+                  <dt className="text-zinc-500 dark:text-zinc-400">官方总耗时 (created→updated)</dt>
+                  <dd className="font-mono font-semibold text-emerald-700 tabular-nums dark:text-emerald-400">
+                    {formatCompactDuration(stepTimings.totalApiSpanMs)}
+                  </dd>
                 </div>
               )}
 
@@ -1012,7 +1135,7 @@ export function DiagnosticCard({
                       key={event.id}
                       className={`rounded-lg border bg-white p-3.5 dark:bg-zinc-900/80 ${eventToneBorder}`}
                     >
-                      {/* Row 1: Round & Event Label + Independent Review Mode Badge */}
+                      {/* Row 1: Round & Event Label + Prominent Duration Pill + Independent Review Mode Badge */}
                       <div className="flex flex-wrap items-start justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-2 text-xs">
                           <span className="rounded-md bg-zinc-900 px-2 py-0.5 font-mono text-[11px] font-semibold text-white dark:bg-zinc-100 dark:text-zinc-900">
@@ -1026,6 +1149,42 @@ export function DiagnosticCard({
                               <span>{prevStepInfo.shortLabel}</span>
                               <ArrowRight className="h-2.5 w-2.5" />
                               <span>{curStepInfo.shortLabel}</span>
+                            </span>
+                          )}
+                          {liveElapsed !== null && (
+                            <span
+                              title={
+                                event.durationSource === "api_updated"
+                                  ? "相邻官方 updated 时间差"
+                                  : event.inProgress
+                                  ? "当前审核实时等待时长"
+                                  : "相邻本地观测时间差"
+                              }
+                              className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${
+                                event.eventType === "rejected" ||
+                                event.eventType === "fast_rejected"
+                                  ? "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/35 dark:bg-amber-500/15 dark:text-amber-200"
+                                  : event.eventType === "approved"
+                                  ? "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/35 dark:bg-emerald-500/15 dark:text-emerald-300"
+                                  : event.eventType === "limit_locked" ||
+                                    event.eventType === "failed"
+                                  ? "border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-500/35 dark:bg-rose-500/15 dark:text-rose-300"
+                                  : event.inProgress
+                                  ? "border-indigo-200 bg-indigo-50 text-indigo-700 dark:border-indigo-500/35 dark:bg-indigo-500/15 dark:text-indigo-300"
+                                  : "border-zinc-200 bg-zinc-100 text-zinc-700 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300"
+                              }`}
+                            >
+                              <Clock className="h-3 w-3" />
+                              <span>
+                                {event.eventType === "rejected" ||
+                                event.eventType === "fast_rejected" ||
+                                event.eventType === "approved" ||
+                                event.eventType === "limit_locked" ||
+                                event.eventType === "failed" ||
+                                event.inProgress
+                                  ? `审核耗时 ${formatCompactDuration(liveElapsed)}`
+                                  : `本步耗时 ${formatCompactDuration(liveElapsed)}`}
+                              </span>
                             </span>
                           )}
                         </div>

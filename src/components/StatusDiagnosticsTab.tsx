@@ -26,7 +26,11 @@ import {
 import { CountryFlag } from "./CountryFlag";
 import { DiagnosticCard } from "./DiagnosticCard";
 import { ReviewModeBadge } from "./ReviewModeBadge";
-import { inferReviewMode } from "@/lib/review-inference";
+import {
+  formatCompactDuration,
+  inferReviewMode,
+  parseApiTimestampMs,
+} from "@/lib/review-inference";
 import { getCountryInfo, getStepInfo, formatTimestamp } from "@/lib/sheerid-dictionaries";
 import { parseBatchSheerIdInput, parseSheerIdInput } from "@/lib/sheerid-parser";
 import {
@@ -34,6 +38,7 @@ import {
   deleteHistoryItem,
   getOrRecordFirstTrackedAt,
   loadHistory,
+  loadVerificationTrace,
   recordVerificationObservation,
   updateHistoryNote,
   upsertHistoryRecord,
@@ -1055,6 +1060,28 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
                   singleResult?.verificationId.toLowerCase() ===
                     item.verificationId.toLowerCase();
 
+                const savedTrace = loadVerificationTrace(item.verificationId);
+                let historyTimingTag: string | null = null;
+                if (savedTrace) {
+                  const lastRound =
+                    savedTrace.rounds.length > 0
+                      ? savedTrace.rounds[savedTrace.rounds.length - 1]
+                      : null;
+                  if (lastRound && !lastRound.inProgress && lastRound.durationMs !== null) {
+                    historyTimingTag = `审 ${formatCompactDuration(lastRound.durationMs)}`;
+                  } else {
+                    const lastEv =
+                      savedTrace.auditHistory && savedTrace.auditHistory.length > 0
+                        ? savedTrace.auditHistory[savedTrace.auditHistory.length - 1]
+                        : null;
+                    const createdMs = lastEv?.apiCreatedMs ?? parseApiTimestampMs(lastEv?.rawPayload?.created);
+                    const updatedMs = lastEv?.apiUpdatedMs ?? parseApiTimestampMs(lastEv?.rawPayload?.updated);
+                    if (createdMs !== null && updatedMs !== null && updatedMs >= createdMs) {
+                      historyTimingTag = `总耗时 ${formatCompactDuration(updatedMs - createdMs)}`;
+                    }
+                  }
+                }
+
                 return (
                   <div
                     key={item.verificationId}
@@ -1137,11 +1164,18 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
 
                     {/* Mini 5-Step Visual Progress Bar */}
                     <div className="mt-2.5 space-y-1">
-                      <div className="flex items-center justify-between text-[10px]">
+                      <div className="flex items-center justify-between gap-2 text-[10px]">
                         <span className="text-zinc-500 dark:text-zinc-400">认证进度</span>
-                        <span className="font-medium text-zinc-700 dark:text-zinc-300">
-                          {style.stepProgressLabel}
-                        </span>
+                        <div className="flex items-center gap-1.5">
+                          {historyTimingTag && (
+                            <span className="rounded bg-white/80 px-1.5 py-0.2 font-mono text-[10px] font-semibold text-indigo-700 ring-1 ring-indigo-200/70 dark:bg-zinc-900 dark:text-indigo-300 dark:ring-indigo-500/30">
+                              {historyTimingTag}
+                            </span>
+                          )}
+                          <span className="font-medium text-zinc-700 dark:text-zinc-300">
+                            {style.stepProgressLabel}
+                          </span>
+                        </div>
                       </div>
                       <div className="grid grid-cols-5 gap-1">
                         {[0, 1, 2, 3, 4].map((segIdx) => {

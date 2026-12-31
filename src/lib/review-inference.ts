@@ -1,5 +1,6 @@
 import { formatReviewTime } from "./sheerid-dictionaries";
 import type {
+  AuditHistoryEvent,
   ReviewInferenceResult,
   VerificationRawResponse,
   VerificationRoundRecord,
@@ -454,5 +455,232 @@ export function inferReviewMode(
     durationMs: null,
     durationText: null,
     isPostHoc: true,
+  };
+}
+
+export interface StepTimingBucket {
+  index: number; // 0..4 matching TIMELINE_MILESTONES
+  key: string;
+  label: string;
+  durationMs: number | null;
+  isLive: boolean;
+  skipped: boolean;
+  source: "api_updated" | "local_observed" | null;
+  visitCount: number;
+}
+
+export interface ReviewRoundTimingSummary {
+  roundNumber: number;
+  durationMs: number | null;
+  inProgress: boolean;
+  outcomeLabel: string;
+  outcomeTone: "success" | "warning" | "danger" | "info";
+  source: "api_updated" | "local_observed" | null;
+}
+
+export interface VerificationTimingBreakdown {
+  stepBuckets: StepTimingBucket[];
+  reviewRounds: ReviewRoundTimingSummary[];
+  totalReviewMs: number | null;
+  totalUserWaitMs: number | null;
+  totalApiSpanMs: number | null;
+  totalTrackedMs: number | null;
+}
+
+export function stepToMilestoneIndex(step: string | null | undefined): number {
+  if (!step) return -1;
+  if (step.startsWith("collect") && step.endsWith("PersonalInfo")) return 0;
+  if (step === "sso" || step === "emailLoop") return 1;
+  if (step === "docUpload") return 2;
+  if (step === "pending") return 3;
+  if (step === "success") return 4;
+  return -1;
+}
+
+/**
+ * Computes honest per-step durations and highlighted per-round review durations
+ * from real SheerID timestamps (created/updated) and local observed auditHistory.
+ * Never fabricates timing when data is absent.
+ */
+export function computeStepTimings(
+  auditHistory: AuditHistoryEvent[],
+  rounds: VerificationRoundRecord[],
+  fullVerification: VerificationRawResponse | null | undefined,
+  options?: { nowMs?: number; firstTrackedAt?: number }
+): VerificationTimingBreakdown {
+  const nowMs = options?.nowMs ?? Date.now();
+  const createdMs = parseApiTimestampMs(fullVerification?.created);
+  const updatedMs = parseApiTimestampMs(fullVerification?.updated);
+  const currentStep = fullVerification?.currentStep ?? null;
+  const isTerminal = currentStep === "success" || currentStep === "error";
+
+  const totalApiSpanMs =
+    createdMs !== null && updatedMs !== null && updatedMs >= createdMs
+      ? updatedMs - createdMs
+      : null;
+
+  const totalTrackedMs =
+    options?.firstTrackedAt && options.firstTrackedAt > 0
+      ? Math.max(0, nowMs - options.firstTrackedAt)
+      : null;
+
+  const buckets: StepTimingBucket[] = [
+    { index: 0, key: "collectStudentPersonalInfo", label: "创建 / 填写信息", durationMs: null, isLive: false, skipped: false, source: null, visitCount: 0 },
+    { index: 1, key: "verify", label: "SSO / 邮箱验证", durationMs: null, isLive: false, skipped: false, source: null, visitCount: 0 },
+    { index: 2, key: "docUpload", label: "上传证明材料", durationMs: null, isLive: false, skipped: false, source: null, visitCount: 0 },
+    { index: 3, key: "pending", label: "系统 / 人工审核", durationMs: null, isLive: false, skipped: false, source: null, visitCount: 0 },
+    { index: 4, key: "success", label: "验证通过", durationMs: null, isLive: false, skipped: false, source: null, visitCount: 0 },
+  ];
+
+  const addBucketMs = (
+    idx: number,
+    ms: number,
+    src: "api_updated" | "local_observed"
+  ) => {
+    if (idx < 0 || idx > 4 || ms < 0) return;
+    const b = buckets[idx];
+    b.durationMs = (b.durationMs ?? 0) + ms;
+    b.visitCount += 1;
+    if (b.source !== "api_updated") {
+      b.source = src;
+    }
+  };
+
+  // Walk consecutive auditHistory transitions to accumulate real dwell time per step
+  for (let i = 0; i < auditHistory.length; i++) {
+    const cur = auditHistory[i];
+    const curIdx = stepToMilestoneIndex(cur.currentStep);
+    if (curIdx >= 0 && buckets[curIdx].visitCount === 0) {
+      buckets[curIdx].visitCount = 1;
+    }
+
+    if (i < auditHistory.length - 1) {
+      const next = auditHistory[i + 1];
+      let deltaMs: number;
+      let src: "api_updated" | "local_observed";
+
+      if (
+        cur.apiUpdatedMs !== null &&
+        next.apiUpdatedMs !== null &&
+        next.apiUpdatedMs > cur.apiUpdatedMs
+      ) {
+        deltaMs = next.apiUpdatedMs - cur.apiUpdatedMs;
+        src = "api_updated";
+      } else {
+        deltaMs = Math.max(0, next.observedAt - cur.observedAt);
+        src = "local_observed";
+      }
+
+      if (next.eventType === "fast_rejected") {
+        // Fast OCR review happened between two docUpload observations -> credit to Review step (index 3)
+        addBucketMs(3, deltaMs, src);
+      } else if (curIdx >= 0) {
+        addBucketMs(curIdx, deltaMs, src);
+      }
+    }
+  }
+
+  // Add live dwell time for the currently active non-terminal step
+  const latestEvent = auditHistory.length > 0 ? auditHistory[auditHistory.length - 1] : null;
+  const activeIdx = stepToMilestoneIndex(currentStep);
+  if (!isTerminal && activeIdx >= 0) {
+    const refStart =
+      latestEvent?.apiUpdatedMs ??
+      updatedMs ??
+      latestEvent?.observedAt ??
+      options?.firstTrackedAt ??
+      null;
+    if (refStart !== null) {
+      const liveDelta = Math.max(0, nowMs - refStart);
+      const src: "api_updated" | "local_observed" =
+        latestEvent?.apiUpdatedMs !== null || updatedMs !== null
+          ? "api_updated"
+          : "local_observed";
+      buckets[activeIdx].durationMs = (buckets[activeIdx].durationMs ?? 0) + liveDelta;
+      buckets[activeIdx].isLive = true;
+      buckets[activeIdx].visitCount = Math.max(1, buckets[activeIdx].visitCount);
+      if (!buckets[activeIdx].source) {
+        buckets[activeIdx].source = src;
+      }
+    }
+  }
+
+  // Mark skipped intermediate stages (only when we observed live multi-step history)
+  if (auditHistory.length >= 2 && activeIdx > 0) {
+    for (let idx = 1; idx < activeIdx; idx++) {
+      if (buckets[idx].visitCount === 0 && buckets[idx].durationMs === null) {
+        buckets[idx].skipped = true;
+      }
+    }
+  }
+
+  // Build explicit per-round review duration summaries (focusing on review steps!)
+  const reviewRounds: ReviewRoundTimingSummary[] = [];
+  if (rounds.length > 0) {
+    for (const r of rounds) {
+      const dur = r.inProgress
+        ? Math.max(0, nowMs - r.startedAt)
+        : r.durationMs ??
+          (r.endedAt !== null ? Math.max(0, r.endedAt - r.startedAt) : null);
+
+      let outcomeLabel = "审核排队中";
+      let outcomeTone: "success" | "warning" | "danger" | "info" = "info";
+      if (!r.inProgress) {
+        if (r.toStep === "success") {
+          outcomeLabel = "通过";
+          outcomeTone = "success";
+        } else if (r.toStep === "docUpload") {
+          outcomeLabel = "被拒补件";
+          outcomeTone = "warning";
+        } else if (r.toStep === "error") {
+          outcomeLabel = "失败/锁死";
+          outcomeTone = "danger";
+        } else {
+          outcomeLabel = r.toStep ?? "完成";
+          outcomeTone = "info";
+        }
+      }
+
+      reviewRounds.push({
+        roundNumber: r.roundNumber,
+        durationMs: dur,
+        inProgress: r.inProgress,
+        outcomeLabel,
+        outcomeTone,
+        source: r.startedFromApiTimestamp ? "api_updated" : "local_observed",
+      });
+    }
+  } else if (currentStep === "pending") {
+    const startRef = updatedMs ?? options?.firstTrackedAt ?? nowMs;
+    reviewRounds.push({
+      roundNumber: 1,
+      durationMs: Math.max(0, nowMs - startRef),
+      inProgress: true,
+      outcomeLabel: "审核排队中",
+      outcomeTone: "info",
+      source: updatedMs !== null ? "api_updated" : "local_observed",
+    });
+  }
+
+  const totalReviewMs =
+    buckets[3].durationMs !== null
+      ? buckets[3].durationMs
+      : reviewRounds.length > 0
+      ? reviewRounds.reduce((acc, r) => acc + (r.durationMs ?? 0), 0)
+      : null;
+
+  const userWaitParts = [buckets[0].durationMs, buckets[1].durationMs, buckets[2].durationMs].filter(
+    (v): v is number => v !== null
+  );
+  const totalUserWaitMs =
+    userWaitParts.length > 0 ? userWaitParts.reduce((a, b) => a + b, 0) : null;
+
+  return {
+    stepBuckets: buckets,
+    reviewRounds,
+    totalReviewMs,
+    totalUserWaitMs,
+    totalApiSpanMs,
+    totalTrackedMs,
   };
 }
