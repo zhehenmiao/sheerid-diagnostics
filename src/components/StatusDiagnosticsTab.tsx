@@ -5,8 +5,13 @@ import {
   AlertCircle,
   BellRing,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
+  ClipboardPaste,
+  Clock,
+  Eraser,
+  FileWarning,
   History,
   Layers,
   Loader2,
@@ -16,6 +21,7 @@ import {
   Sparkles,
   Trash2,
   X,
+  XCircle,
 } from "lucide-react";
 import { CountryFlag } from "./CountryFlag";
 import { DiagnosticCard } from "./DiagnosticCard";
@@ -54,10 +60,97 @@ interface BatchResultEntry {
 
 const DEFAULT_POLL_INTERVAL_SEC = 5;
 
+type HistoryFilter = "all" | "active" | "success" | "error";
+
+interface HistoryStepStyle {
+  borderAccent: string;
+  cardBg: string;
+  badgeClass: string;
+  barActiveClass: string;
+  stepProgressLabel: string;
+  isError: boolean;
+  isPending: boolean;
+}
+
+function getHistoryStepStyle(stepKey: string | null): HistoryStepStyle {
+  const info = getStepInfo(stepKey);
+  if (stepKey === "success") {
+    return {
+      borderAccent: "border-l-emerald-500",
+      cardBg: "bg-emerald-50/35 dark:bg-emerald-950/15",
+      badgeClass:
+        "border-emerald-200 bg-emerald-100/90 text-emerald-800 dark:border-emerald-500/35 dark:bg-emerald-500/20 dark:text-emerald-300",
+      barActiveClass: "bg-emerald-500",
+      stepProgressLabel: "5/5 已通过",
+      isError: false,
+      isPending: false,
+    };
+  }
+  if (stepKey === "error") {
+    return {
+      borderAccent: "border-l-rose-500",
+      cardBg: "bg-rose-50/35 dark:bg-rose-950/15",
+      badgeClass:
+        "border-rose-200 bg-rose-100/90 text-rose-800 dark:border-rose-500/35 dark:bg-rose-500/20 dark:text-rose-300",
+      barActiveClass: "bg-rose-500",
+      stepProgressLabel: "异常终止",
+      isError: true,
+      isPending: false,
+    };
+  }
+  if (stepKey === "pending") {
+    return {
+      borderAccent: "border-l-indigo-500",
+      cardBg: "bg-indigo-50/35 dark:bg-indigo-950/15",
+      badgeClass:
+        "border-indigo-200 bg-indigo-100/90 text-indigo-800 dark:border-indigo-500/35 dark:bg-indigo-500/20 dark:text-indigo-300",
+      barActiveClass: "bg-indigo-500",
+      stepProgressLabel: "4/5 审核排队中",
+      isError: false,
+      isPending: true,
+    };
+  }
+  if (stepKey === "docUpload") {
+    return {
+      borderAccent: "border-l-amber-500",
+      cardBg: "bg-amber-50/40 dark:bg-amber-950/15",
+      badgeClass:
+        "border-amber-200 bg-amber-100/90 text-amber-800 dark:border-amber-500/35 dark:bg-amber-500/20 dark:text-amber-300",
+      barActiveClass: "bg-amber-500",
+      stepProgressLabel: "3/5 待传/补件",
+      isError: false,
+      isPending: false,
+    };
+  }
+  if (stepKey === "sso" || stepKey === "emailLoop") {
+    return {
+      borderAccent: "border-l-cyan-500",
+      cardBg: "bg-cyan-50/35 dark:bg-cyan-950/15",
+      badgeClass:
+        "border-cyan-200 bg-cyan-100/90 text-cyan-800 dark:border-cyan-500/35 dark:bg-cyan-500/20 dark:text-cyan-300",
+      barActiveClass: "bg-cyan-500",
+      stepProgressLabel: `2/5 ${info.shortLabel}`,
+      isError: false,
+      isPending: false,
+    };
+  }
+  return {
+    borderAccent: "border-l-slate-400 dark:border-l-zinc-500",
+    cardBg: "bg-zinc-50/70 dark:bg-zinc-950/40",
+    badgeClass:
+      "border-zinc-200 bg-zinc-100 text-zinc-700 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300",
+    barActiveClass: "bg-slate-400 dark:bg-zinc-500",
+    stepProgressLabel: `1/5 ${info.shortLabel}`,
+    isError: false,
+    isPending: false,
+  };
+}
+
 export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsTabProps) {
   const [mode, setMode] = useState<"single" | "batch">("single");
   const [singleInput, setSingleInput] = useState("");
   const [batchInput, setBatchInput] = useState("");
+  const singleTextareaRef = useRef<HTMLTextAreaElement>(null);
 
   // Single mode state
   const [singleLoading, setSingleLoading] = useState(false);
@@ -74,6 +167,11 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
     message: string;
   } | null>(null);
   const [flashingTitle, setFlashingTitle] = useState<string | null>(null);
+
+  // History filter & refresh-all state
+  const [historyFilter, setHistoryFilter] = useState<HistoryFilter>("all");
+  const [historySearch, setHistorySearch] = useState("");
+  const [refreshingAllHistory, setRefreshingAllHistory] = useState(false);
 
   // Batch mode state
   const [batchLoading, setBatchLoading] = useState(false);
@@ -316,6 +414,101 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
     setBatchLoading(false);
   };
 
+  const handleClearSingleInput = () => {
+    setSingleInput("");
+    setSingleError(null);
+    requestAnimationFrame(() => {
+      singleTextareaRef.current?.focus();
+    });
+  };
+
+  const handlePasteAndDiagnose = async () => {
+    setSingleError(null);
+    try {
+      const clipText = (await navigator.clipboard.readText()).trim();
+      if (!clipText) {
+        setSingleError("剪贴板为空，请先复制 SheerID 链接或 24 位 ID。");
+        singleTextareaRef.current?.focus();
+        return;
+      }
+      setSingleInput(clipText);
+      const parsed = parseSheerIdInput(clipText);
+      if (!parsed.verificationId) {
+        setSingleError("已粘贴剪贴板内容，但未识别到有效 24 位 verificationId。");
+        return;
+      }
+      await runSingleQuery({
+        verificationId: parsed.verificationId,
+        programId: parsed.programId,
+        sourceUrl: parsed.sourceUrl,
+      });
+    } catch {
+      setSingleError("浏览器未授权读取剪贴板，请直接点击输入框按 Ctrl+V 粘贴。");
+      singleTextareaRef.current?.focus();
+    }
+  };
+
+  const handleRefreshAllHistory = async () => {
+    if (history.length === 0 || refreshingAllHistory) return;
+    setRefreshingAllHistory(true);
+    const snapshotList = [...history];
+    let cursor = 0;
+    const concurrency = 3;
+
+    const worker = async () => {
+      while (cursor < snapshotList.length) {
+        const item = snapshotList[cursor++];
+        const res = await fetchStatusForItem(item.verificationId, item.programId);
+        recordVerificationObservation(item.verificationId, res.data);
+        const next = upsertHistoryRecord({
+          verificationId: item.verificationId,
+          programId: res.programId ?? item.programId,
+          lastStep: res.data?.currentStep ?? (res.ok ? null : "error"),
+          country: res.data?.country ?? res.theme?.countries?.[0] ?? null,
+          programName: res.theme?.programName ?? res.theme?.brandName ?? null,
+          sourceUrl: item.sourceUrl,
+        });
+        setHistory(next);
+      }
+    };
+
+    await Promise.all(Array.from({ length: Math.min(concurrency, snapshotList.length) }, worker));
+    setRefreshingAllHistory(false);
+  };
+
+  const historyCounts = useMemo(() => {
+    let success = 0;
+    let error = 0;
+    let active = 0;
+    for (const item of history) {
+      if (item.lastStep === "success") success++;
+      else if (item.lastStep === "error") error++;
+      else active++;
+    }
+    return { all: history.length, success, error, active };
+  }, [history]);
+
+  const filteredHistory = useMemo(() => {
+    const q = historySearch.trim().toLowerCase();
+    return history.filter((item) => {
+      if (historyFilter === "success" && item.lastStep !== "success") return false;
+      if (historyFilter === "error" && item.lastStep !== "error") return false;
+      if (
+        historyFilter === "active" &&
+        (item.lastStep === "success" || item.lastStep === "error")
+      ) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        item.verificationId.toLowerCase().includes(q) ||
+        item.note.toLowerCase().includes(q) ||
+        (item.programName?.toLowerCase().includes(q) ?? false) ||
+        (item.country?.toLowerCase().includes(q) ?? false)
+      );
+    });
+  }, [history, historyFilter, historySearch]);
+
   const handleRecheckHistory = (item: TrackingHistoryItem) => {
     setMode("single");
     const displayValue = item.sourceUrl
@@ -387,9 +580,10 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
 
           {mode === "single" ? (
             <form onSubmit={handleSingleSubmit} className="space-y-3">
-              <div className="relative">
+              <div>
                 <textarea
-                  rows={2}
+                  ref={singleTextareaRef}
+                  rows={3}
                   value={singleInput}
                   onChange={(e) => setSingleInput(e.target.value)}
                   onKeyDown={(e) => {
@@ -398,30 +592,18 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
                       void handleSingleSubmit();
                     }
                   }}
-                  placeholder="例如：https://services.sheerid.com/verify/67c8c14f5f17a83b745e3f82/?verificationId=67f1a2b3c4d5e6f708192a3b 或直接粘贴 24 位 verificationId"
-                  className="w-full resize-none rounded-lg border border-zinc-300 bg-zinc-50/50 px-3.5 py-2.5 pr-10 font-mono text-xs text-zinc-900 placeholder:font-sans placeholder:text-zinc-400 focus:border-indigo-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 dark:border-zinc-700 dark:bg-zinc-950/60 dark:text-zinc-100 dark:placeholder:text-zinc-500 dark:focus:border-indigo-400 dark:focus:bg-zinc-950"
+                  placeholder="粘贴 SheerID 链接（如 https://services.sheerid.com/verify/.../?verificationId=...）、Google One 跳转链接或 24 位 verificationId"
+                  className="thin-scrollbar w-full resize-none rounded-lg border border-zinc-300 bg-zinc-50/50 px-3.5 py-2.5 font-mono text-xs leading-relaxed text-zinc-900 transition-colors placeholder:font-sans placeholder:text-zinc-400 focus:border-indigo-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 dark:border-zinc-700 dark:bg-zinc-950/60 dark:text-zinc-100 dark:placeholder:text-zinc-500 dark:focus:border-indigo-400 dark:focus:bg-zinc-950"
                 />
-                {singleInput && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSingleInput("");
-                      setSingleError(null);
-                    }}
-                    className="absolute right-2.5 top-2.5 rounded p-1 text-zinc-400 hover:bg-zinc-200/60 hover:text-zinc-600 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
-                    title="清空输入"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                )}
               </div>
 
               {/* Live Extracted Preview Pills */}
               {singleInput.trim() && (
-                <div className="flex flex-wrap items-center gap-2 text-xs">
+                <div className="animate-fade-in flex flex-wrap items-center gap-2 text-xs">
                   <span className="text-zinc-500 dark:text-zinc-400">智能提取结果：</span>
                   {liveParsedSingle.verificationId ? (
-                    <span className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-mono text-[11px] text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300">
+                    <span className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-mono text-[11px] font-medium text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300">
+                      <CheckCircle2 className="h-3 w-3" />
                       verificationId: {liveParsedSingle.verificationId}
                     </span>
                   ) : (
@@ -430,7 +612,7 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
                     </span>
                   )}
                   {liveParsedSingle.programId && (
-                    <span className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-mono text-[11px] text-indigo-700 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300">
+                    <span className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-mono text-[11px] font-medium text-indigo-700 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300">
                       programId: {liveParsedSingle.programId}
                     </span>
                   )}
@@ -438,28 +620,52 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
               )}
 
               {singleError && (
-                <div className="flex items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300">
+                <div className="animate-fade-in flex items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300">
                   <AlertCircle className="h-4 w-4 shrink-0" />
                   <span>{singleError}</span>
                 </div>
               )}
 
-              <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2.5 pt-0.5">
                 <span className="text-[11px] text-zinc-400 dark:text-zinc-500">
-                  支持 Google One / Spotify / YouTube 等带跳转参数的嵌套 URL，按 Enter 快速查询
+                  支持 Google One / Spotify / YouTube 等嵌套链接，按 Enter 快速查询
                 </span>
-                <button
-                  type="submit"
-                  disabled={singleLoading || !singleInput.trim()}
-                  className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  {singleLoading ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <Search className="h-3.5 w-3.5" />
-                  )}
-                  <span>{singleLoading ? "正在直连 SheerID..." : "开始诊断"}</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handlePasteAndDiagnose()}
+                    disabled={singleLoading}
+                    title="直接读取剪贴板中的新链接并开始诊断"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50/70 px-3 py-2 text-xs font-medium text-indigo-700 transition hover:bg-indigo-100 active:scale-[0.98] disabled:opacity-50 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300 dark:hover:bg-indigo-500/25"
+                  >
+                    <ClipboardPaste className="h-3.5 w-3.5" />
+                    <span>粘贴并诊断</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleClearSingleInput}
+                    disabled={!singleInput && !singleError}
+                    title="清空当前链接并自动聚焦输入框"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs font-medium text-zinc-600 transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700 dark:hover:text-zinc-100"
+                  >
+                    <Eraser className="h-3.5 w-3.5" />
+                    <span>清空链接</span>
+                  </button>
+
+                  <button
+                    type="submit"
+                    disabled={singleLoading || !singleInput.trim()}
+                    className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-indigo-500 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {singleLoading ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Search className="h-3.5 w-3.5" />
+                    )}
+                    <span>{singleLoading ? "正在直连 SheerID..." : "开始诊断"}</span>
+                  </button>
+                </div>
               </div>
             </form>
           ) : (
@@ -716,75 +922,205 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
         )}
       </div>
 
-      {/* Right Column: Local Query History */}
+      {/* Right Column: Color-Coded Local Query History with Mini Progress Bars */}
       <aside className="xl:col-span-4">
         <div className="sticky top-20 rounded-xl border border-zinc-200 bg-white p-4 shadow-sm dark:border-zinc-800 dark:bg-zinc-900/90">
-          <div className="mb-3 flex items-center justify-between">
+          <div className="mb-3 flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <History className="h-4 w-4 text-indigo-500" />
               <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
                 本地追踪历史
               </h3>
-              <span className="rounded-full bg-zinc-100 px-2 py-0.5 font-mono text-[11px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">
+              <span className="rounded-full bg-indigo-50 px-2 py-0.5 font-mono text-[11px] font-semibold text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300">
                 {history.length}
               </span>
             </div>
             {history.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setHistory(clearHistory())}
-                className="text-xs text-zinc-400 transition hover:text-rose-500"
-              >
-                清空
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleRefreshAllHistory()}
+                  disabled={refreshingAllHistory}
+                  title="批量刷新所有历史记录的最新状态"
+                  className="inline-flex items-center gap-1 rounded-md border border-zinc-200 bg-zinc-50 px-2 py-1 text-[11px] font-medium text-zinc-600 transition hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700 active:scale-[0.97] disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:border-indigo-500/40 dark:hover:text-indigo-300"
+                >
+                  <RefreshCw
+                    className={`h-3 w-3 ${refreshingAllHistory ? "animate-spin" : ""}`}
+                  />
+                  <span>{refreshingAllHistory ? "刷新中" : "全部刷新"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setHistory(clearHistory())}
+                  className="text-xs text-zinc-400 transition hover:text-rose-500"
+                >
+                  清空
+                </button>
+              </div>
             )}
           </div>
+
+          {/* Color-Coded Status Filter Chips */}
+          {history.length > 0 && (
+            <div className="mb-3 space-y-2">
+              <div className="grid grid-cols-4 gap-1.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setHistoryFilter("all")}
+                  className={`rounded-lg border px-2 py-1 font-medium transition active:scale-[0.97] ${
+                    historyFilter === "all"
+                      ? "border-zinc-900 bg-zinc-900 text-white dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-900"
+                      : "border-zinc-200 bg-zinc-50 text-zinc-600 hover:bg-zinc-100 dark:border-zinc-800 dark:bg-zinc-950/50 dark:text-zinc-400"
+                  }`}
+                >
+                  全部 {historyCounts.all}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setHistoryFilter("active")}
+                  className={`rounded-lg border px-2 py-1 font-medium transition active:scale-[0.97] ${
+                    historyFilter === "active"
+                      ? "border-amber-500 bg-amber-500 text-white"
+                      : "border-amber-200/80 bg-amber-50/70 text-amber-700 hover:bg-amber-100/70 dark:border-amber-500/25 dark:bg-amber-500/10 dark:text-amber-300"
+                  }`}
+                >
+                  进行 {historyCounts.active}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setHistoryFilter("success")}
+                  className={`rounded-lg border px-2 py-1 font-medium transition active:scale-[0.97] ${
+                    historyFilter === "success"
+                      ? "border-emerald-500 bg-emerald-500 text-white"
+                      : "border-emerald-200/80 bg-emerald-50/70 text-emerald-700 hover:bg-emerald-100/70 dark:border-emerald-500/25 dark:bg-emerald-500/10 dark:text-emerald-300"
+                  }`}
+                >
+                  通过 {historyCounts.success}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setHistoryFilter("error")}
+                  className={`rounded-lg border px-2 py-1 font-medium transition active:scale-[0.97] ${
+                    historyFilter === "error"
+                      ? "border-rose-500 bg-rose-500 text-white"
+                      : "border-rose-200/80 bg-rose-50/70 text-rose-700 hover:bg-rose-100/70 dark:border-rose-500/25 dark:bg-rose-500/10 dark:text-rose-300"
+                  }`}
+                >
+                  失败 {historyCounts.error}
+                </button>
+              </div>
+
+              {history.length >= 4 && (
+                <div className="relative">
+                  <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-zinc-400" />
+                  <input
+                    type="text"
+                    value={historySearch}
+                    onChange={(e) => setHistorySearch(e.target.value)}
+                    placeholder="按备注、ID 或国家筛选..."
+                    className="w-full rounded-lg border border-zinc-200 bg-zinc-50/70 py-1.5 pl-8 pr-7 text-[11px] text-zinc-800 placeholder:text-zinc-400 focus:border-indigo-400 focus:bg-white focus:outline-none dark:border-zinc-800 dark:bg-zinc-950/60 dark:text-zinc-200"
+                  />
+                  {historySearch && (
+                    <button
+                      type="button"
+                      onClick={() => setHistorySearch("")}
+                      className="absolute right-2 top-1.5 text-zinc-400 hover:text-zinc-600"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
           {history.length === 0 ? (
             <div className="rounded-lg border border-dashed border-zinc-200 py-10 text-center text-xs text-zinc-400 dark:border-zinc-800 dark:text-zinc-500">
               暂无查询记录
               <p className="mt-1 text-[11px]">历史记录仅保存在当前浏览器 localStorage 中</p>
             </div>
+          ) : filteredHistory.length === 0 ? (
+            <div className="rounded-lg border border-dashed border-zinc-200 py-8 text-center text-xs text-zinc-400 dark:border-zinc-800 dark:text-zinc-500">
+              当前筛选条件下暂无记录
+            </div>
           ) : (
-            <div className="max-h-[620px] space-y-2.5 overflow-y-auto pr-1">
-              {history.map((item) => {
+            <div className="thin-scrollbar max-h-[640px] space-y-2.5 overflow-y-auto pr-1">
+              {filteredHistory.map((item) => {
                 const step = getStepInfo(item.lastStep);
+                const style = getHistoryStepStyle(item.lastStep);
                 const country = getCountryInfo(item.country);
                 const isEditing = editingNoteId === item.verificationId;
+                const isActive =
+                  mode === "single" &&
+                  singleResult?.verificationId.toLowerCase() ===
+                    item.verificationId.toLowerCase();
 
                 return (
                   <div
                     key={item.verificationId}
-                    className="rounded-lg border border-zinc-200/80 bg-zinc-50/60 p-3 transition hover:border-zinc-300 dark:border-zinc-800 dark:bg-zinc-950/40 dark:hover:border-zinc-700"
+                    className={`rounded-lg border border-l-4 p-3 transition-all duration-200 ${
+                      style.borderAccent
+                    } ${style.cardBg} ${
+                      isActive
+                        ? "border-indigo-300 shadow-xs ring-2 ring-indigo-500/20 dark:border-indigo-500/50"
+                        : "border-zinc-200/90 hover:-translate-y-0.5 hover:border-zinc-300 hover:shadow-xs dark:border-zinc-800 dark:hover:border-zinc-700"
+                    }`}
                   >
                     <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0 flex-1">
+                      <button
+                        type="button"
+                        onClick={() => handleRecheckHistory(item)}
+                        className="min-w-0 flex-1 text-left"
+                        title="点击加载并刷新该认证记录"
+                      >
                         <div className="flex items-center gap-1.5">
-                          <span className="truncate font-mono text-xs font-medium text-zinc-800 dark:text-zinc-200">
+                          <span className="truncate font-mono text-xs font-semibold text-zinc-900 dark:text-zinc-100">
                             {item.verificationId}
                           </span>
                           {country && (
                             <CountryFlag code={country.code} title={country.nameZh} size="sm" />
                           )}
+                          {isActive && (
+                            <span className="shrink-0 rounded bg-indigo-600 px-1.5 py-0.2 text-[9px] font-semibold text-white">
+                              当前
+                            </span>
+                          )}
                         </div>
-                        <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                          <span className="rounded bg-white px-1.5 py-0.5 text-[11px] font-medium text-zinc-700 shadow-2xs ring-1 ring-zinc-200 dark:bg-zinc-900 dark:text-zinc-300 dark:ring-zinc-700">
-                            {step.shortLabel}
+
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${style.badgeClass}`}
+                          >
+                            {item.lastStep === "success" ? (
+                              <CheckCircle2 className="h-2.5 w-2.5" />
+                            ) : item.lastStep === "error" ? (
+                              <XCircle className="h-2.5 w-2.5" />
+                            ) : item.lastStep === "docUpload" ? (
+                              <FileWarning className="h-2.5 w-2.5" />
+                            ) : (
+                              <Clock
+                                className={`h-2.5 w-2.5 ${
+                                  style.isPending ? "animate-pulse" : ""
+                                }`}
+                              />
+                            )}
+                            <span>{step.shortLabel}</span>
                           </span>
+
                           {item.programName && (
                             <span className="truncate text-[11px] text-zinc-500 dark:text-zinc-400">
                               {item.programName}
                             </span>
                           )}
                         </div>
-                      </div>
+                      </button>
 
-                      <div className="flex shrink-0 items-center gap-1">
+                      <div className="flex shrink-0 items-center gap-0.5">
                         <button
                           type="button"
                           onClick={() => handleRecheckHistory(item)}
                           title="一键复查"
-                          className="rounded-md p-1.5 text-zinc-500 transition hover:bg-indigo-50 hover:text-indigo-600 dark:hover:bg-indigo-500/15 dark:hover:text-indigo-400"
+                          className="rounded-md p-1.5 text-zinc-500 transition hover:bg-indigo-100/70 hover:text-indigo-700 active:scale-95 dark:hover:bg-indigo-500/20 dark:hover:text-indigo-300"
                         >
                           <RefreshCw className="h-3.5 w-3.5" />
                         </button>
@@ -792,10 +1128,42 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
                           type="button"
                           onClick={() => setHistory(deleteHistoryItem(item.verificationId))}
                           title="删除记录"
-                          className="rounded-md p-1.5 text-zinc-400 transition hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-500/15 dark:hover:text-rose-400"
+                          className="rounded-md p-1.5 text-zinc-400 transition hover:bg-rose-100/70 hover:text-rose-600 active:scale-95 dark:hover:bg-rose-500/20 dark:hover:text-rose-400"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
+                      </div>
+                    </div>
+
+                    {/* Mini 5-Step Visual Progress Bar */}
+                    <div className="mt-2.5 space-y-1">
+                      <div className="flex items-center justify-between text-[10px]">
+                        <span className="text-zinc-500 dark:text-zinc-400">认证进度</span>
+                        <span className="font-medium text-zinc-700 dark:text-zinc-300">
+                          {style.stepProgressLabel}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-5 gap-1">
+                        {[0, 1, 2, 3, 4].map((segIdx) => {
+                          const isFilled = style.isError
+                            ? segIdx === 0
+                            : item.lastStep === "success"
+                            ? true
+                            : step.order >= segIdx;
+                          const isCurrentSeg = !style.isError && step.order === segIdx;
+                          return (
+                            <div
+                              key={segIdx}
+                              className={`h-1.5 rounded-full transition-all duration-300 ${
+                                isFilled
+                                  ? `${style.barActiveClass} ${
+                                      isCurrentSeg && style.isPending ? "animate-pulse" : ""
+                                    }`
+                                  : "bg-zinc-200/90 dark:bg-zinc-800"
+                              }`}
+                            />
+                          );
+                        })}
                       </div>
                     </div>
 
@@ -830,10 +1198,10 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
                             setEditingNoteId(item.verificationId);
                             setEditingNoteValue(item.note);
                           }}
-                          className="group flex w-full items-center gap-1.5 text-left text-[11px] text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
+                          className="group flex w-full items-center gap-1.5 text-left text-[11px] text-zinc-500 transition hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
                         >
                           <Pencil className="h-3 w-3 shrink-0 opacity-60 group-hover:opacity-100" />
-                          <span className="truncate">
+                          <span className="truncate font-medium">
                             {item.note ? item.note : "添加备注标签..."}
                           </span>
                         </button>
@@ -841,7 +1209,7 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
                     </div>
 
                     <div className="mt-2 flex items-center justify-between text-[10px] text-zinc-400 dark:text-zinc-500">
-                      <span>首查：{formatTimestamp(item.firstTrackedAt)}</span>
+                      <span>首查：{formatTimestamp(item.firstTrackedAt)?.slice(5)}</span>
                       <span>最近：{formatTimestamp(item.lastCheckedAt)?.slice(5)}</span>
                     </div>
                   </div>

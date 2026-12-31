@@ -14,8 +14,10 @@ import {
   Copy,
   Download,
   ExternalLink,
+  FileText,
   Globe,
   Info,
+  Lightbulb,
   ListChecks,
   RefreshCw,
   School,
@@ -131,6 +133,7 @@ export function DiagnosticCard({
 }: DiagnosticCardProps) {
   const [showJson, setShowJson] = useState(false);
   const [copiedJson, setCopiedJson] = useState(false);
+  const [copiedBrief, setCopiedBrief] = useState(false);
   const [reverseTimeline, setReverseTimeline] = useState(false);
   const [expandedSnapshotIds, setExpandedSnapshotIds] = useState<Record<string, boolean>>({});
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -243,6 +246,94 @@ export function DiagnosticCard({
     }
   };
 
+  const nextActionAdvice = useMemo(() => {
+    const errCodes = diagnosticItems.map((i) => i.code);
+    if (currentStep === "success") {
+      return {
+        tone: "emerald" as const,
+        title: "认证已通过，可前往领取优惠",
+        detail: "点击右下角「跳转到原始验证页」或返回商家活动页面完成最终兑换。",
+      };
+    }
+    if (errCodes.includes("docReviewLimitExceeded") || errCodes.includes("verificationLimitExceeded")) {
+      return {
+        tone: "rose" as const,
+        title: "当前链接已达次数上限，无法继续提交",
+        detail: "该 verificationId 已被系统锁定，继续刷新不会恢复。建议重新核对材料合规性或更换有效会话。",
+      };
+    }
+    if (errCodes.includes("fraudRulesReject")) {
+      return {
+        tone: "rose" as const,
+        title: "触发环境/IP 风控，切勿高频重试",
+        detail: "请检查网络出口、浏览器指纹与账号关联度，避免同一代理节点连续发起多次申请。",
+      };
+    }
+    if (currentStep === "pending") {
+      return {
+        tone: "indigo" as const,
+        title: "正在审核排队中，建议保持高频轮询",
+        detail: "上方已支持 5 秒自动轮询；审核出结果后将自动停止轮询并弹窗+闪烁标签页提醒。",
+      };
+    }
+    if (currentStep === "docUpload") {
+      return {
+        tone: "amber" as const,
+        title: diagnosticItems.length > 0 ? "材料未通过，请针对性修改后补件" : "等待上传官方学生证明材料",
+        detail:
+          diagnosticItems.length > 0
+            ? "请严格对照下方红色/琥珀色被拒原因修改文件，确保姓名、校名与当前学期日期完整清晰后再上传。"
+            : "建议上传在读证明、带日期本学期课表或学费收据；提交前保持 5 秒轮询开启即可精准捕捉机审耗时。",
+      };
+    }
+    if (currentStep === "sso" || currentStep === "emailLoop") {
+      return {
+        tone: "cyan" as const,
+        title: currentStep === "sso" ? "请完成学校单点登录（SSO）" : "请前往教育邮箱查收验证邮件",
+        detail:
+          currentStep === "sso"
+            ? "点击右下角跳转原验证页，通过学校官方门户登录后即可实时自动通过。"
+            : "请检查教育邮箱收件箱及垃圾邮件夹，点击官方确认链接后刷新查看结果。",
+      };
+    }
+    if (currentStep?.startsWith("collect")) {
+      return {
+        tone: "zinc" as const,
+        title: "尚未提交基础信息表单",
+        detail: "请先在原始验证页填写姓名、学校与出生日期（可用顶部「学校库查询」核对精确校名防拼错）。",
+      };
+    }
+    return null;
+  }, [currentStep, diagnosticItems]);
+
+  const handleCopyDiagnosticBrief = async () => {
+    const lines = [
+      `【SheerID 诊断简报】`,
+      `verificationId: ${result.verificationId}`,
+      result.programId ? `programId: ${result.programId}` : null,
+      `当前状态: ${stepInfo.label} (${currentStep ?? "unknown"}) | HTTP ${result.httpStatus}`,
+      countryInfo ? `国家/地区: ${countryInfo.code} ${countryInfo.nameZh}` : null,
+      overallInference
+        ? `审核方式研判(非官方): ${overallInference.label} [置信度:${overallInference.confidence}] - ${overallInference.reason}`
+        : null,
+      summary
+        ? `提交/补件/被拒: 提交 ${summary.totalSubmissions} 次 | 补件 ${summary.resubmissions} 次 | 被拒 ${summary.totalRejections} 次`
+        : null,
+      diagnosticItems.length > 0
+        ? `异常/拒因: ${diagnosticItems.map((d) => `${d.resolved.title}(${d.code})`).join("；")}`
+        : null,
+      `查询时间: ${formatTimestamp(Date.now())}`,
+    ].filter(Boolean);
+
+    try {
+      await navigator.clipboard.writeText(lines.join("\n"));
+      setCopiedBrief(true);
+      setTimeout(() => setCopiedBrief(false), 1800);
+    } catch {
+      // ignore
+    }
+  };
+
   const handleExportAuditLog = () => {
     const exportPayload = {
       exportedAt: new Date().toISOString(),
@@ -337,7 +428,7 @@ export function DiagnosticCard({
   };
 
   return (
-    <div className="overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-sm dark:border-zinc-800 dark:bg-zinc-900/90">
+    <div className="animate-fade-in overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-sm transition-shadow hover:shadow-md dark:border-zinc-800 dark:bg-zinc-900/90">
       {/* Top Header Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-200 bg-zinc-50/70 px-5 py-4 dark:border-zinc-800 dark:bg-zinc-900">
         <div className="flex flex-wrap items-center gap-2.5">
@@ -504,6 +595,31 @@ export function DiagnosticCard({
         {/* Review Mode Heuristic Summary (Non-official inference) */}
         {overallInference && (
           <ReviewModeBadge inference={overallInference} variant="summary" />
+        )}
+
+        {/* Human-Friendly Next-Step Advisor */}
+        {nextActionAdvice && (
+          <div
+            className={`flex items-start gap-2.5 rounded-lg border px-3.5 py-2.5 text-xs ${
+              nextActionAdvice.tone === "emerald"
+                ? "border-emerald-200 bg-emerald-50/60 text-emerald-900 dark:border-emerald-500/25 dark:bg-emerald-950/20 dark:text-emerald-200"
+                : nextActionAdvice.tone === "rose"
+                ? "border-rose-200 bg-rose-50/60 text-rose-900 dark:border-rose-500/25 dark:bg-rose-950/20 dark:text-rose-200"
+                : nextActionAdvice.tone === "amber"
+                ? "border-amber-200 bg-amber-50/60 text-amber-900 dark:border-amber-500/25 dark:bg-amber-950/20 dark:text-amber-200"
+                : nextActionAdvice.tone === "indigo"
+                ? "border-indigo-200 bg-indigo-50/60 text-indigo-900 dark:border-indigo-500/25 dark:bg-indigo-950/20 dark:text-indigo-200"
+                : nextActionAdvice.tone === "cyan"
+                ? "border-cyan-200 bg-cyan-50/60 text-cyan-900 dark:border-cyan-500/25 dark:bg-cyan-950/20 dark:text-cyan-200"
+                : "border-zinc-200 bg-zinc-50 text-zinc-700 dark:border-zinc-800 dark:bg-zinc-950/40 dark:text-zinc-300"
+            }`}
+          >
+            <Lightbulb className="mt-0.5 h-4 w-4 shrink-0 opacity-85" />
+            <div className="space-y-0.5">
+              <div className="font-semibold">下一步建议：{nextActionAdvice.title}</div>
+              <p className="text-[11px] leading-relaxed opacity-90">{nextActionAdvice.detail}</p>
+            </div>
+          </div>
         )}
 
         {/* Highlighted Rejection Reasons & Error Diagnostics */}
@@ -1049,8 +1165,21 @@ export function DiagnosticCard({
 
             <button
               type="button"
+              onClick={handleCopyDiagnosticBrief}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 transition hover:bg-zinc-50 active:scale-[0.98] dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700"
+            >
+              {copiedBrief ? (
+                <Check className="h-3.5 w-3.5 text-emerald-500" />
+              ) : (
+                <FileText className="h-3.5 w-3.5" />
+              )}
+              <span>{copiedBrief ? "已复制简报" : "复制诊断简报"}</span>
+            </button>
+
+            <button
+              type="button"
               onClick={handleExportAuditLog}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 transition hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 transition hover:bg-zinc-50 active:scale-[0.98] dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700"
             >
               <Download className="h-3.5 w-3.5" />
               <span>导出完整追踪日志 (JSON)</span>
