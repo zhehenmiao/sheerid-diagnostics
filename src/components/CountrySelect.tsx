@@ -2,6 +2,7 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronDown, Globe, Search, X } from "lucide-react";
+import { CountryFlag } from "./CountryFlag";
 import { COUNTRIES, getCountryInfo, type CountryInfo } from "@/lib/sheerid-dictionaries";
 
 interface CountrySelectProps {
@@ -67,7 +68,7 @@ export function CountrySelect({
         <span className="flex items-center gap-2 truncate">
           {selected ? (
             <>
-              <span className="text-sm">{selected.flag}</span>
+              <CountryFlag code={selected.code} title={selected.nameZh} />
               <span className="font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
                 {selected.code}
               </span>
@@ -154,7 +155,7 @@ export function CountrySelect({
                     }`}
                   >
                     <span className="flex items-center gap-2 truncate">
-                      <span>{country.flag}</span>
+                      <CountryFlag code={country.code} title={country.nameZh} />
                       <span className="w-6 font-mono text-[11px] text-zinc-400">
                         {country.code}
                       </span>
@@ -191,7 +192,7 @@ export function CountrySelect({
                     }`}
                   >
                     <span className="flex items-center gap-2 truncate">
-                      <span>{country.flag}</span>
+                      <CountryFlag code={country.code} title={country.nameZh} />
                       <span className="w-6 font-mono text-[11px] text-zinc-400">
                         {country.code}
                       </span>

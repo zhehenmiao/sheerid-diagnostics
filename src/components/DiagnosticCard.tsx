@@ -27,6 +27,7 @@ import {
   resolveDiagnosticCode,
   TIMELINE_MILESTONES,
 } from "@/lib/sheerid-dictionaries";
+import { CountryFlag } from "./CountryFlag";
 import type { StatusProxyResponse } from "@/lib/sheerid-types";
 
 interface DiagnosticCardProps {
@@ -530,7 +531,7 @@ export function DiagnosticCard({
                 <dd className="font-medium text-zinc-900 dark:text-zinc-100">
                   {countryInfo ? (
                     <span className="inline-flex items-center gap-1.5">
-                      <span>{countryInfo.flag}</span>
+                      <CountryFlag code={countryInfo.code} title={countryInfo.nameZh} />
                       <span className="font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
                         {countryInfo.code}
                       </span>
@@ -608,9 +609,10 @@ export function DiagnosticCard({
                       return (
                         <span
                           key={code}
-                          className="rounded border border-zinc-200 bg-white px-1.5 py-0.5 font-mono text-[10px] text-zinc-600 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300"
+                          className="inline-flex items-center gap-1 rounded border border-zinc-200 bg-white px-1.5 py-0.5 font-mono text-[10px] text-zinc-600 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300"
                         >
-                          {info?.flag} {code}
+                          <CountryFlag code={code} title={info?.nameZh ?? code} size="sm" />
+                          <span>{code}</span>
                         </span>
                       );
                     })}

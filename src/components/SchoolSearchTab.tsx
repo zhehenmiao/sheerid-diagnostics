@@ -17,6 +17,7 @@ import {
   ShieldCheck,
   X,
 } from "lucide-react";
+import { CountryFlag } from "./CountryFlag";
 import { CountrySelect } from "./CountrySelect";
 import {
   formatOrgTypeLabel,
@@ -751,7 +752,7 @@ export function SchoolSearchTab({ prefillProgram }: SchoolSearchTabProps) {
                         <td className="px-4 py-3 whitespace-nowrap text-zinc-700 dark:text-zinc-300">
                           {country ? (
                             <span className="inline-flex items-center gap-1.5">
-                              <span>{country.flag}</span>
+                              <CountryFlag code={country.code} title={country.nameZh} />
                               <span className="font-mono text-[11px] text-zinc-500">
                                 {country.code}
                               </span>
@@ -814,8 +815,10 @@ export function SchoolSearchTab({ prefillProgram }: SchoolSearchTabProps) {
                         </span>
                       )}
                       {country && (
-                        <span>
-                          {country.flag} {country.code} {country.nameZh}
+                        <span className="inline-flex items-center gap-1">
+                          <CountryFlag code={country.code} title={country.nameZh} size="sm" />
+                          <span className="font-mono">{country.code}</span>
+                          <span>{country.nameZh}</span>
                         </span>
                       )}
                       {org.type && (

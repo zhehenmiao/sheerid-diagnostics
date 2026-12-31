@@ -16,6 +16,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { CountryFlag } from "./CountryFlag";
 import { DiagnosticCard } from "./DiagnosticCard";
 import { getCountryInfo, getStepInfo, formatTimestamp } from "@/lib/sheerid-dictionaries";
 import { parseBatchSheerIdInput, parseSheerIdInput } from "@/lib/sheerid-parser";
@@ -566,8 +567,9 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
                             {step.label}
                           </span>
                           {country && (
-                            <span className="text-xs text-zinc-500 dark:text-zinc-400">
-                              {country.flag} {country.code}
+                            <span className="inline-flex items-center gap-1 text-xs text-zinc-500 dark:text-zinc-400">
+                              <CountryFlag code={country.code} title={country.nameZh} size="sm" />
+                              <span className="font-mono">{country.code}</span>
                             </span>
                           )}
                           {issueCount > 0 && (
@@ -656,9 +658,7 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
                             {item.verificationId}
                           </span>
                           {country && (
-                            <span className="shrink-0 text-xs" title={country.nameZh}>
-                              {country.flag}
-                            </span>
+                            <CountryFlag code={country.code} title={country.nameZh} size="sm" />
                           )}
                         </div>
                         <div className="mt-1 flex flex-wrap items-center gap-1.5">
