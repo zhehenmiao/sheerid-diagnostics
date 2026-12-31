@@ -13,6 +13,11 @@ import type {
 
 export const dynamic = "force-dynamic";
 
+const NO_CACHE_HEADERS = {
+  "Cache-Control": "no-store, no-cache, must-revalidate",
+  "CDN-Cache-Control": "no-store",
+};
+
 async function fetchProgramThemeSilent(programId: string): Promise<ProgramThemeMeta | null> {
   if (!isValidHex24(programId)) return null;
   try {
@@ -49,7 +54,7 @@ export async function GET(request: NextRequest) {
       errorType: "INVALID_INPUT",
       errorMessage: "verificationId 格式无效，应为 24 位十六进制字符串。",
     };
-    return NextResponse.json(body, { status: 400 });
+    return NextResponse.json(body, { status: 400, headers: NO_CACHE_HEADERS });
   }
 
   const verificationUrl = `https://services.sheerid.com/rest/v2/verification/${encodeURIComponent(
@@ -101,7 +106,7 @@ export async function GET(request: NextRequest) {
           rawData?.systemErrorMessage ||
           "未找到该验证记录（404），验证链接可能已过期或 ID 无效。",
       };
-      return NextResponse.json(body, { status: 404 });
+      return NextResponse.json(body, { status: 404, headers: NO_CACHE_HEADERS });
     }
 
     if (verificationRes.status === 429) {
@@ -117,7 +122,7 @@ export async function GET(request: NextRequest) {
         errorType: "RATE_LIMITED",
         errorMessage: "SheerID 接口触发限流（HTTP 429），请稍后再试。",
       };
-      return NextResponse.json(body, { status: 429 });
+      return NextResponse.json(body, { status: 429, headers: NO_CACHE_HEADERS });
     }
 
     if (!verificationRes.ok) {
@@ -135,7 +140,7 @@ export async function GET(request: NextRequest) {
           rawData?.systemErrorMessage ||
           `SheerID 上游返回异常状态码 HTTP ${verificationRes.status}`,
       };
-      return NextResponse.json(body, { status: verificationRes.status });
+      return NextResponse.json(body, { status: verificationRes.status, headers: NO_CACHE_HEADERS });
     }
 
     const body: StatusProxyResponse = {
@@ -148,7 +153,7 @@ export async function GET(request: NextRequest) {
       data: rawData,
       theme: resolvedTheme,
     };
-    return NextResponse.json(body, { status: 200 });
+    return NextResponse.json(body, { status: 200, headers: NO_CACHE_HEADERS });
   } catch (error) {
     const isWhitelist = error instanceof WhitelistError;
     const isAbort = error instanceof Error && error.name === "AbortError";
@@ -169,6 +174,6 @@ export async function GET(request: NextRequest) {
         ? error.message
         : "代理请求 SheerID 接口失败",
     };
-    return NextResponse.json(body, { status });
+    return NextResponse.json(body, { status, headers: NO_CACHE_HEADERS });
   }
 }

@@ -10,6 +10,11 @@ import type { OrgsProxyResponse, SheerIdOrganization } from "@/lib/sheerid-types
 
 export const dynamic = "force-dynamic";
 
+const NO_CACHE_HEADERS = {
+  "Cache-Control": "no-store, no-cache, must-revalidate",
+  "CDN-Cache-Control": "no-store",
+};
+
 export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
   const name = searchParams.get("name")?.trim() ?? "";
@@ -48,7 +53,7 @@ export async function GET(request: NextRequest) {
           errorType: "INVALID_INPUT",
           errorMessage: "programId 格式无效，应为 24 位十六进制字符串。",
         };
-        return NextResponse.json(body, { status: 400 });
+        return NextResponse.json(body, { status: 400, headers: NO_CACHE_HEADERS });
       }
 
       const themeUrl = `https://services.sheerid.com/rest/v2/program/${encodeURIComponent(
@@ -70,7 +75,7 @@ export async function GET(request: NextRequest) {
               ? "未找到该活动配置，无法解析专属 orgSearchUrl。"
               : `解析活动配置失败（HTTP ${themeRes.status}）。`,
         };
-        return NextResponse.json(body, { status: themeRes.status });
+        return NextResponse.json(body, { status: themeRes.status, headers: NO_CACHE_HEADERS });
       }
 
       const meta = extractProgramThemeMeta(
@@ -154,7 +159,7 @@ export async function GET(request: NextRequest) {
         errorType: "RATE_LIMITED",
         errorMessage: "SheerID 学校搜索接口限流（HTTP 429），请稍后重试。",
       };
-      return NextResponse.json(body, { status: 429 });
+      return NextResponse.json(body, { status: 429, headers: NO_CACHE_HEADERS });
     }
 
     if (!upstreamRes.ok) {
@@ -169,7 +174,7 @@ export async function GET(request: NextRequest) {
         errorType: "UPSTREAM_ERROR",
         errorMessage: `SheerID 查校接口返回异常状态码 HTTP ${upstreamRes.status}`,
       };
-      return NextResponse.json(body, { status: upstreamRes.status });
+      return NextResponse.json(body, { status: upstreamRes.status, headers: NO_CACHE_HEADERS });
     }
 
     const organizations: SheerIdOrganization[] = Array.isArray(upstreamRes.json)
@@ -185,7 +190,7 @@ export async function GET(request: NextRequest) {
       organizations,
       appliedParams,
     };
-    return NextResponse.json(body, { status: 200 });
+    return NextResponse.json(body, { status: 200, headers: NO_CACHE_HEADERS });
   } catch (error) {
     const isWhitelist = error instanceof WhitelistError;
     const isAbort = error instanceof Error && error.name === "AbortError";
@@ -205,6 +210,6 @@ export async function GET(request: NextRequest) {
         ? error.message
         : "代理请求 SheerID 查校接口失败。",
     };
-    return NextResponse.json(body, { status });
+    return NextResponse.json(body, { status, headers: NO_CACHE_HEADERS });
   }
 }
