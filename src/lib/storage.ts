@@ -673,6 +673,10 @@ function saveAllTraces(map: Record<string, VerificationTraceState>): void {
   }
 }
 
+export function loadTraceMap(): Record<string, VerificationTraceState> {
+  return loadAllTraces();
+}
+
 export function loadVerificationTrace(verificationId: string): VerificationTraceState | null {
   const map = loadAllTraces();
   return map[verificationId.toLowerCase()] ?? null;

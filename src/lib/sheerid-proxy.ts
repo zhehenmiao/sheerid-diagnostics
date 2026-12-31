@@ -253,6 +253,10 @@ export function extractProgramThemeMeta(
     ...(orgSearchParams?.countries ?? []),
   ]);
 
+  const excludedOrgCount = Array.isArray(config.excludedOrganizationIds)
+    ? config.excludedOrganizationIds.length
+    : 0;
+
   return {
     programId,
     programName,
@@ -260,6 +264,17 @@ export function extractProgramThemeMeta(
     countries: Array.from(countryCandidates).filter((c) => /^[A-Z]{2}$/.test(c)),
     orgSearchUrl,
     orgSearchParams,
-    raw: themeJson,
+    excludedOrgCount,
+    features: {
+      ssoEnabled: Boolean(themeJson.ssoEnabled),
+      emailLoopEnabled: Boolean(themeJson.emailLoopEnabled),
+      docUploadEnabled: Boolean(themeJson.docUploadEnabled),
+      captchaEnabled: Boolean(themeJson.captchaEnabled),
+      fingerprintEnabled: Boolean(
+        themeJson.fingerprintEnabled ||
+          themeJson.ipqsDeviceFingerprintEnabled ||
+          themeJson.threatMetrixEnabled
+      ),
+    },
   };
 }

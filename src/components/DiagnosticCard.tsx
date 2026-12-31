@@ -139,14 +139,17 @@ export function DiagnosticCard({
   const [expandedSnapshotIds, setExpandedSnapshotIds] = useState<Record<string, boolean>>({});
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  useEffect(() => {
-    const timer = setInterval(() => setNowMs(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, []);
-
   const data = result.data;
   const theme = result.theme;
   const currentStep = data?.currentStep ?? (result.ok ? null : "error");
+  const isTerminalStep = currentStep === "success" || currentStep === "error";
+
+  useEffect(() => {
+    if (compact && isTerminalStep) return;
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [compact, isTerminalStep]);
+
   const stepInfo = getStepInfo(currentStep);
 
   const countryInfo = getCountryInfo(data?.country ?? theme?.countries?.[0] ?? null);
@@ -161,7 +164,6 @@ export function DiagnosticCard({
   const snapshots = trace?.snapshots ?? [];
   const auditHistory = trace?.auditHistory ?? [];
   const summary = trace?.summary ?? null;
-  const isTerminalStep = currentStep === "success" || currentStep === "error";
 
   const overallInference = useMemo(() => {
     if (!data) return null;
@@ -992,6 +994,39 @@ export function DiagnosticCard({
                   </dd>
                 </div>
               ))}
+
+              {theme?.features && (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <dt className="text-zinc-500 dark:text-zinc-400">活动风控与核验能力</dt>
+                  <dd className="flex flex-wrap justify-end gap-1">
+                    {theme.features.ssoEnabled && (
+                      <span className="rounded bg-cyan-50 px-1.5 py-0.5 text-[10px] font-medium text-cyan-700 ring-1 ring-cyan-200/80 dark:bg-cyan-500/15 dark:text-cyan-300 dark:ring-cyan-500/30">
+                        SSO
+                      </span>
+                    )}
+                    {theme.features.emailLoopEnabled && (
+                      <span className="rounded bg-blue-50 px-1.5 py-0.5 text-[10px] font-medium text-blue-700 ring-1 ring-blue-200/80 dark:bg-blue-500/15 dark:text-blue-300 dark:ring-blue-500/30">
+                        教育邮箱
+                      </span>
+                    )}
+                    {theme.features.docUploadEnabled && (
+                      <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 ring-1 ring-amber-200/80 dark:bg-amber-500/15 dark:text-amber-300 dark:ring-amber-500/30">
+                        材料上传
+                      </span>
+                    )}
+                    {theme.features.fingerprintEnabled && (
+                      <span className="rounded bg-rose-50 px-1.5 py-0.5 text-[10px] font-medium text-rose-700 ring-1 ring-rose-200/80 dark:bg-rose-500/15 dark:text-rose-300 dark:ring-rose-500/30">
+                        设备指纹风控
+                      </span>
+                    )}
+                    {Boolean(theme.excludedOrgCount && theme.excludedOrgCount > 0) && (
+                      <span className="rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[10px] text-zinc-600 ring-1 ring-zinc-200 dark:bg-zinc-800 dark:text-zinc-300 dark:ring-zinc-700">
+                        黑名单校 {theme.excludedOrgCount}
+                      </span>
+                    )}
+                  </dd>
+                </div>
+              )}
 
               {theme && theme.countries.length > 0 && (
                 <div className="border-t border-zinc-200/70 pt-2 dark:border-zinc-800">

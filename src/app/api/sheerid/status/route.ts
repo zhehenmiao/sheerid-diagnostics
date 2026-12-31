@@ -38,6 +38,7 @@ export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
   const verificationId = searchParams.get("verificationId")?.trim() ?? "";
   const rawProgramId = searchParams.get("programId")?.trim() ?? "";
+  const skipTheme = searchParams.get("skipTheme") === "1";
   const initialProgramId = isValidHex24(rawProgramId) ? rawProgramId : null;
   const fetchedAt = new Date().toISOString();
 
@@ -64,7 +65,9 @@ export async function GET(request: NextRequest) {
   try {
     const [verificationRes, initialTheme] = await Promise.all([
       fetchSheerId(verificationUrl, { timeoutMs: 12000 }),
-      initialProgramId ? fetchProgramThemeSilent(initialProgramId) : Promise.resolve(null),
+      !skipTheme && initialProgramId
+        ? fetchProgramThemeSilent(initialProgramId)
+        : Promise.resolve(null),
     ]);
 
     const rawData =
@@ -87,7 +90,9 @@ export async function GET(request: NextRequest) {
 
       if (fromPayload) {
         resolvedProgramId = fromPayload;
-        resolvedTheme = await fetchProgramThemeSilent(fromPayload);
+        if (!skipTheme) {
+          resolvedTheme = await fetchProgramThemeSilent(fromPayload);
+        }
       }
     }
 

@@ -16,9 +16,10 @@ export function CountryFlag({
   size = "md",
   className = "",
 }: CountryFlagProps) {
-  const [failed, setFailed] = useState(false);
+  const [failedCode, setFailedCode] = useState<string | null>(null);
   const normalized = code?.trim().toUpperCase() ?? "";
   const isValid = /^[A-Z]{2}$/.test(normalized);
+  const failed = failedCode === normalized;
 
   const sizeClass = size === "sm" ? "h-3 w-[18px]" : "h-3.5 w-[21px]";
 
@@ -40,7 +41,7 @@ export function CountryFlag({
       title={title ?? normalized}
       loading="lazy"
       decoding="async"
-      onError={() => setFailed(true)}
+      onError={() => setFailedCode(normalized)}
       className={`inline-block shrink-0 rounded-[2px] object-cover ring-1 ring-black/10 dark:ring-white/15 ${sizeClass} ${className}`}
     />
   );

@@ -192,8 +192,7 @@ export function SchoolSearchTab({ prefillProgram }: SchoolSearchTabProps) {
         return;
       }
 
-      // Avoid empty global queries with no country/keyword spam, require >= 1 char or program pool active
-      if (mode === "global" && !searchTerm.trim()) {
+      if (!searchTerm.trim()) {
         setSearchResponse(null);
         return;
       }
@@ -260,13 +259,19 @@ export function SchoolSearchTab({ prefillProgram }: SchoolSearchTabProps) {
     ]
   );
 
-  // 300ms debounced auto-search
+  // 300ms debounced auto-search + clean abort on unmount
   useEffect(() => {
     const timer = setTimeout(() => {
       void executeOrgSearch(keyword);
     }, 300);
     return () => clearTimeout(timer);
   }, [keyword, executeOrgSearch]);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
 
   const toggleType = (typeVal: string) => {
     setSelectedTypes((prev) =>
@@ -352,7 +357,10 @@ export function SchoolSearchTab({ prefillProgram }: SchoolSearchTabProps) {
           <div className="inline-flex rounded-lg border border-zinc-200 bg-zinc-100/80 p-0.5 dark:border-zinc-700 dark:bg-zinc-800/80">
             <button
               type="button"
-              onClick={() => setMode("global")}
+              onClick={() => {
+                setMode("global");
+                setSearchResponse(null);
+              }}
               className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition ${
                 mode === "global"
                   ? "bg-white text-zinc-900 shadow-xs dark:bg-zinc-900 dark:text-zinc-100"
@@ -364,7 +372,10 @@ export function SchoolSearchTab({ prefillProgram }: SchoolSearchTabProps) {
             </button>
             <button
               type="button"
-              onClick={() => setMode("program")}
+              onClick={() => {
+                setMode("program");
+                setSearchResponse(null);
+              }}
               className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition ${
                 mode === "program"
                   ? "bg-white text-zinc-900 shadow-xs dark:bg-zinc-900 dark:text-zinc-100"
@@ -461,8 +472,24 @@ export function SchoolSearchTab({ prefillProgram }: SchoolSearchTabProps) {
                     value={programSourceInput}
                     onChange={(e) => setProgramSourceInput(e.target.value)}
                     placeholder="https://services.sheerid.com/verify/{programId}/... 或 https://orgsearch.sheerid.net/rest/organization/search?..."
-                    className="h-10 w-full rounded-lg border border-zinc-300 bg-zinc-50/50 pl-9 pr-3 font-mono text-xs text-zinc-900 placeholder:font-sans placeholder:text-zinc-400 focus:border-indigo-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+                    className="h-10 w-full rounded-lg border border-zinc-300 bg-zinc-50/50 pl-9 pr-9 font-mono text-xs text-zinc-900 placeholder:font-sans placeholder:text-zinc-400 focus:border-indigo-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
                   />
+                  {programSourceInput && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProgramSourceInput("");
+                        setProgramMeta(null);
+                        setDirectOrgSearchUrl(null);
+                        setProgramError(null);
+                        setSearchResponse(null);
+                      }}
+                      title="清空活动链接"
+                      className="absolute right-2.5 top-2.5 rounded p-0.5 text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-200"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  )}
                 </div>
                 <button
                   type="submit"

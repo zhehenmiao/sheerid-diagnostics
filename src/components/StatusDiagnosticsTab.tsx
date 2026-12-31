@@ -38,7 +38,7 @@ import {
   deleteHistoryItem,
   getOrRecordFirstTrackedAt,
   loadHistory,
-  loadVerificationTrace,
+  loadTraceMap,
   recordVerificationObservation,
   updateHistoryNote,
   upsertHistoryRecord,
@@ -184,8 +184,9 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
   const [expandedBatchIds, setExpandedBatchIds] = useState<Record<string, boolean>>({});
   const [batchInvalidLines, setBatchInvalidLines] = useState<string[]>([]);
 
-  // Local history state
+  // Local history & cached trace map state (avoids repeated JSON.parse per render)
   const [history, setHistory] = useState<TrackingHistoryItem[]>([]);
+  const [traceMap, setTraceMap] = useState<Record<string, VerificationTraceState>>({});
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
   const [editingNoteValue, setEditingNoteValue] = useState("");
 
@@ -195,19 +196,26 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
     sourceUrl: string | null;
   } | null>(null);
   const pollInFlightRef = useRef(false);
+  const cachedThemeRef = useRef<StatusProxyResponse["theme"]>(null);
   const [activeTargetId, setActiveTargetId] = useState<string | null>(null);
 
   useEffect(() => {
     setHistory(loadHistory());
+    setTraceMap(loadTraceMap());
   }, []);
 
   const liveParsedSingle = useMemo(() => parseSheerIdInput(singleInput), [singleInput]);
   const liveParsedBatch = useMemo(() => parseBatchSheerIdInput(batchInput), [batchInput]);
 
   const fetchStatusForItem = useCallback(
-    async (verificationId: string, programId: string | null): Promise<StatusProxyResponse> => {
+    async (
+      verificationId: string,
+      programId: string | null,
+      options?: { skipTheme?: boolean }
+    ): Promise<StatusProxyResponse> => {
       const qs = new URLSearchParams({ verificationId, _t: String(Date.now()) });
       if (programId) qs.set("programId", programId);
+      if (options?.skipTheme) qs.set("skipTheme", "1");
 
       try {
         const res = await fetch(`/api/sheerid/status?${qs.toString()}`, {
@@ -251,6 +259,8 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
       } else {
         setSingleLoading(true);
         setSingleError(null);
+        setTerminalToast(null);
+        setFlashingTitle(null);
       }
 
       const trackedAt = getOrRecordFirstTrackedAt(params.verificationId);
@@ -264,13 +274,35 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
       setActiveTargetId(params.verificationId);
 
       try {
-        const res = await fetchStatusForItem(params.verificationId, params.programId);
+        const canReuseTheme =
+          Boolean(params.silent) &&
+          cachedThemeRef.current !== null &&
+          (!params.programId || cachedThemeRef.current.programId === params.programId);
+
+        const rawRes = await fetchStatusForItem(params.verificationId, params.programId, {
+          skipTheme: canReuseTheme,
+        });
+
+        const mergedTheme = rawRes.theme ?? (canReuseTheme ? cachedThemeRef.current : null);
+        if (rawRes.theme) {
+          cachedThemeRef.current = rawRes.theme;
+        } else if (!params.silent) {
+          cachedThemeRef.current = null;
+        }
+
+        const res: StatusProxyResponse = { ...rawRes, theme: mergedTheme };
         const nextTrace = recordVerificationObservation(params.verificationId, res.data);
         const step = res.data?.currentStep ?? null;
         const isTerminal = step === "success" || step === "error";
 
         setSingleResult(res);
         setSingleTrace(nextTrace);
+        if (nextTrace) {
+          setTraceMap((prev) => ({
+            ...prev,
+            [params.verificationId.toLowerCase()]: nextTrace,
+          }));
+        }
         setSingleLoading(false);
 
         if (isTerminal) {
@@ -429,6 +461,12 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
         const entry = initialEntries[index];
         const res = await fetchStatusForItem(entry.verificationId, entry.programId);
         const nextTrace = recordVerificationObservation(entry.verificationId, res.data);
+        if (nextTrace) {
+          setTraceMap((prev) => ({
+            ...prev,
+            [entry.verificationId.toLowerCase()]: nextTrace,
+          }));
+        }
 
         setBatchEntries((prev) =>
           prev.map((item, idx) =>
@@ -496,8 +534,16 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
     const worker = async () => {
       while (cursor < snapshotList.length) {
         const item = snapshotList[cursor++];
-        const res = await fetchStatusForItem(item.verificationId, item.programId);
-        recordVerificationObservation(item.verificationId, res.data);
+        const res = await fetchStatusForItem(item.verificationId, item.programId, {
+          skipTheme: true,
+        });
+        const nextTrace = recordVerificationObservation(item.verificationId, res.data);
+        if (nextTrace) {
+          setTraceMap((prev) => ({
+            ...prev,
+            [item.verificationId.toLowerCase()]: nextTrace,
+          }));
+        }
         const next = upsertHistoryRecord({
           verificationId: item.verificationId,
           programId: res.programId ?? item.programId,
@@ -802,6 +848,7 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
 
         {mode === "single" && singleResult && (
           <DiagnosticCard
+            key={singleResult.verificationId}
             result={singleResult}
             firstTrackedAt={singleFirstTrackedAt}
             trace={singleTrace}
@@ -1093,7 +1140,7 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
                   singleResult?.verificationId.toLowerCase() ===
                     item.verificationId.toLowerCase();
 
-                const savedTrace = loadVerificationTrace(item.verificationId);
+                const savedTrace = traceMap[item.verificationId.toLowerCase()] ?? null;
                 let historyTimingTag: string | null = null;
                 if (savedTrace) {
                   const lastRound =

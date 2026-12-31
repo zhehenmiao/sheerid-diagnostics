@@ -42,7 +42,14 @@ export interface ProgramThemeMeta {
     types: string[];
     countries: string[];
   } | null;
-  raw?: Record<string, unknown>;
+  excludedOrgCount?: number;
+  features?: {
+    ssoEnabled: boolean;
+    emailLoopEnabled: boolean;
+    docUploadEnabled: boolean;
+    captchaEnabled: boolean;
+    fingerprintEnabled: boolean;
+  };
 }
 
 export interface StatusProxyResponse {
