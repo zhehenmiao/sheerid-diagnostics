@@ -5,6 +5,7 @@ import type {
   AuditHistoryEvent,
   AuditSummaryStats,
   MetricSourceTag,
+  StatusProxyResponse,
   TrackingHistoryItem,
   VerificationRawResponse,
   VerificationSnapshot,
@@ -14,8 +15,10 @@ import type {
 const HISTORY_KEY = "sheerid_diag_history_v1";
 const FIRST_TRACKED_KEY = "sheerid_diag_first_tracked_v1";
 const TRACES_KEY = "sheerid_diag_traces_v1";
+const RESPONSES_KEY = "sheerid_diag_responses_v1";
 const MAX_HISTORY = 50;
 const MAX_TRACES = 60;
+const MAX_RESPONSES = 60;
 const MAX_SNAPSHOTS_PER_TRACE = 80;
 const MAX_AUDIT_EVENTS_PER_TRACE = 60;
 
@@ -28,13 +31,21 @@ function isBrowser(): boolean {
   return typeof window !== "undefined" && typeof window.localStorage !== "undefined";
 }
 
+function sortHistoryByFirstTracked(items: TrackingHistoryItem[]): TrackingHistoryItem[] {
+  return [...items].sort((a, b) => {
+    const diff = (b.firstTrackedAt ?? 0) - (a.firstTrackedAt ?? 0);
+    if (diff !== 0) return diff;
+    return a.verificationId.localeCompare(b.verificationId);
+  });
+}
+
 export function loadHistory(): TrackingHistoryItem[] {
   if (!isBrowser()) return [];
   try {
     const raw = window.localStorage.getItem(HISTORY_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    return Array.isArray(parsed) ? sortHistoryByFirstTracked(parsed) : [];
   } catch {
     return [];
   }
@@ -43,7 +54,8 @@ export function loadHistory(): TrackingHistoryItem[] {
 export function saveHistory(items: TrackingHistoryItem[]): void {
   if (!isBrowser()) return;
   try {
-    window.localStorage.setItem(HISTORY_KEY, JSON.stringify(items.slice(0, MAX_HISTORY)));
+    const sorted = sortHistoryByFirstTracked(items).slice(0, MAX_HISTORY);
+    window.localStorage.setItem(HISTORY_KEY, JSON.stringify(sorted));
   } catch {
     // ignore quota errors
   }
@@ -96,15 +108,15 @@ export function upsertHistoryRecord(params: {
     sourceUrl: params.sourceUrl ?? existing?.sourceUrl ?? null,
   };
 
-  const next = [
-    updated,
-    ...current.filter(
-      (item) => item.verificationId.toLowerCase() !== params.verificationId.toLowerCase()
-    ),
-  ].slice(0, MAX_HISTORY);
+  // Update existing item in-place without jumping it to the top; keep fixed sort by firstTrackedAt descending
+  const next =
+    existingIdx >= 0
+      ? current.map((item, idx) => (idx === existingIdx ? updated : item))
+      : [updated, ...current];
 
-  saveHistory(next);
-  return next;
+  const sorted = sortHistoryByFirstTracked(next).slice(0, MAX_HISTORY);
+  saveHistory(sorted);
+  return sorted;
 }
 
 export function updateHistoryNote(verificationId: string, note: string): TrackingHistoryItem[] {
@@ -791,6 +803,59 @@ function saveAllTraces(map: Record<string, VerificationTraceState>): void {
 
 export function loadTraceMap(): Record<string, VerificationTraceState> {
   return loadAllTraces();
+}
+
+export function loadResponseCacheMap(): Record<string, StatusProxyResponse> {
+  if (!isBrowser()) return {};
+  try {
+    const raw = window.localStorage.getItem(RESPONSES_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveCachedStatusResponse(
+  verificationId: string,
+  response: StatusProxyResponse
+): void {
+  if (!isBrowser()) return;
+  try {
+    const map = loadResponseCacheMap();
+    map[verificationId.toLowerCase()] = response;
+    const entries = Object.entries(map)
+      .sort(
+        (a, b) =>
+          (Date.parse(b[1].fetchedAt) || 0) - (Date.parse(a[1].fetchedAt) || 0)
+      )
+      .slice(0, MAX_RESPONSES);
+    window.localStorage.setItem(RESPONSES_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export function buildFallbackResponseFromTrace(
+  item: TrackingHistoryItem,
+  trace: VerificationTraceState | null
+): StatusProxyResponse | null {
+  if (!trace || !Array.isArray(trace.auditHistory) || trace.auditHistory.length === 0) {
+    return null;
+  }
+  const latestEv = trace.auditHistory[trace.auditHistory.length - 1];
+  if (!latestEv?.rawPayload) return null;
+  return {
+    ok: true,
+    httpStatus: 200,
+    verificationId: item.verificationId,
+    programId: item.programId,
+    fetchedAt: new Date(latestEv.observedAt).toISOString(),
+    upstreamUrl: `https://services.sheerid.com/rest/v2/verification/${item.verificationId}`,
+    data: latestEv.rawPayload,
+    theme: null,
+  };
 }
 
 export function loadVerificationTrace(verificationId: string): VerificationTraceState | null {

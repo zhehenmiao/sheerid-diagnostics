@@ -34,12 +34,15 @@ import {
 import { getCountryInfo, getStepInfo, formatTimestamp } from "@/lib/sheerid-dictionaries";
 import { parseBatchSheerIdInput, parseSheerIdInput } from "@/lib/sheerid-parser";
 import {
+  buildFallbackResponseFromTrace,
   clearHistory,
   deleteHistoryItem,
   getOrRecordFirstTrackedAt,
   loadHistory,
+  loadResponseCacheMap,
   loadTraceMap,
   recordVerificationObservation,
+  saveCachedStatusResponse,
   updateHistoryNote,
   upsertHistoryRecord,
 } from "@/lib/storage";
@@ -173,10 +176,14 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
   } | null>(null);
   const [flashingTitle, setFlashingTitle] = useState<string | null>(null);
 
-  // History filter & refresh-all state
+  // History filter, background auto-sync & refresh-all state
   const [historyFilter, setHistoryFilter] = useState<HistoryFilter>("all");
   const [historySearch, setHistorySearch] = useState("");
   const [refreshingAllHistory, setRefreshingAllHistory] = useState(false);
+  const [bgAutoSync, setBgAutoSync] = useState(true);
+  const bgSyncInFlightRef = useRef(false);
+  const historyRef = useRef<TrackingHistoryItem[]>([]);
+  const responseCacheRef = useRef<Record<string, StatusProxyResponse>>({});
 
   // Batch mode state
   const [batchLoading, setBatchLoading] = useState(false);
@@ -184,9 +191,10 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
   const [expandedBatchIds, setExpandedBatchIds] = useState<Record<string, boolean>>({});
   const [batchInvalidLines, setBatchInvalidLines] = useState<string[]>([]);
 
-  // Local history & cached trace map state (avoids repeated JSON.parse per render)
+  // Local history, trace map & instant-switch response cache
   const [history, setHistory] = useState<TrackingHistoryItem[]>([]);
   const [traceMap, setTraceMap] = useState<Record<string, VerificationTraceState>>({});
+  const [responseCacheMap, setResponseCacheMap] = useState<Record<string, StatusProxyResponse>>({});
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
   const [editingNoteValue, setEditingNoteValue] = useState("");
 
@@ -195,7 +203,7 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
     programId: string | null;
     sourceUrl: string | null;
   } | null>(null);
-  const pollInFlightRef = useRef(false);
+  const pollInFlightIdRef = useRef<string | null>(null);
   const cachedThemeRef = useRef<StatusProxyResponse["theme"]>(null);
   const queryGenerationRef = useRef(0);
   const [activeTargetId, setActiveTargetId] = useState<string | null>(null);
@@ -203,7 +211,16 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
   useEffect(() => {
     setHistory(loadHistory());
     setTraceMap(loadTraceMap());
+    setResponseCacheMap(loadResponseCacheMap());
   }, []);
+
+  useEffect(() => {
+    historyRef.current = history;
+  }, [history]);
+
+  useEffect(() => {
+    responseCacheRef.current = responseCacheMap;
+  }, [responseCacheMap]);
 
   const liveParsedSingle = useMemo(() => parseSheerIdInput(singleInput), [singleInput]);
   const liveParsedBatch = useMemo(() => parseBatchSheerIdInput(batchInput), [batchInput]);
@@ -252,11 +269,12 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
       sourceUrl: string | null;
       silent?: boolean;
     }) => {
-      if (params.silent && pollInFlightRef.current) {
+      const normalizedId = params.verificationId.toLowerCase();
+      if (params.silent && pollInFlightIdRef.current === normalizedId) {
         return;
       }
       if (params.silent) {
-        pollInFlightRef.current = true;
+        pollInFlightIdRef.current = normalizedId;
       } else {
         queryGenerationRef.current += 1;
         setSingleLoading(true);
@@ -324,6 +342,12 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
         }
 
         const res: StatusProxyResponse = { ...rawRes, theme: mergedTheme };
+        saveCachedStatusResponse(params.verificationId, res);
+        setResponseCacheMap((prev) => ({
+          ...prev,
+          [params.verificationId.toLowerCase()]: res,
+        }));
+
         const step = res.data?.currentStep ?? null;
         const isTerminal = step === "success" || step === "error";
 
@@ -347,8 +371,8 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
           setCountdown(nextInterval || DEFAULT_POLL_INTERVAL_SEC);
         }
       } finally {
-        if (params.silent) {
-          pollInFlightRef.current = false;
+        if (params.silent && pollInFlightIdRef.current === normalizedId) {
+          pollInFlightIdRef.current = null;
         }
       }
     },
@@ -416,6 +440,111 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
     };
   }, [pollIntervalSec, mode, activeTargetId, isActiveTerminal]);
 
+  const syncBackgroundActiveHistory = useCallback(async () => {
+    if (bgSyncInFlightRef.current) return;
+    const isMainPollingActive =
+      mode === "single" && pollIntervalSec > 0 && Boolean(activeTargetId) && !isActiveTerminal;
+    const activeLower = activeTargetId?.toLowerCase() ?? null;
+
+    const targets = historyRef.current.filter((item) => {
+      if (item.lastStep === "success" || item.lastStep === "error") return false;
+      if (isMainPollingActive && activeLower && item.verificationId.toLowerCase() === activeLower) {
+        return false; // Already being polled every 5s in the main panel
+      }
+      return true;
+    });
+
+    if (targets.length === 0) return;
+    bgSyncInFlightRef.current = true;
+
+    try {
+      let cursor = 0;
+      const concurrency = 3;
+      const worker = async () => {
+        while (cursor < targets.length) {
+          const item = targets[cursor++];
+          const key = item.verificationId.toLowerCase();
+          const res = await fetchStatusForItem(item.verificationId, item.programId, {
+            skipTheme: true,
+          });
+          if (!res.data && !res.ok) continue;
+
+          const existingCached = responseCacheRef.current[key];
+          const mergedRes: StatusProxyResponse = {
+            ...res,
+            theme: res.theme ?? existingCached?.theme ?? null,
+          };
+          saveCachedStatusResponse(item.verificationId, mergedRes);
+          setResponseCacheMap((prev) => ({
+            ...prev,
+            [key]: mergedRes,
+          }));
+
+          const nextTrace = recordVerificationObservation(item.verificationId, res.data);
+          if (nextTrace) {
+            setTraceMap((prev) => ({
+              ...prev,
+              [key]: nextTrace,
+            }));
+          }
+
+          const nextHistory = upsertHistoryRecord({
+            verificationId: item.verificationId,
+            programId: res.programId ?? item.programId,
+            lastStep: res.data?.currentStep ?? (res.ok ? null : "error"),
+            country: res.data?.country ?? res.theme?.countries?.[0] ?? null,
+            programName: res.theme?.programName ?? res.theme?.brandName ?? null,
+            sourceUrl: item.sourceUrl,
+          });
+          setHistory(nextHistory);
+
+          if (activeSingleQueryRef.current?.verificationId.toLowerCase() === key) {
+            setSingleResult(mergedRes);
+            setSingleTrace(nextTrace);
+          }
+        }
+      };
+
+      await Promise.all(Array.from({ length: Math.min(concurrency, targets.length) }, worker));
+    } finally {
+      bgSyncInFlightRef.current = false;
+    }
+  }, [fetchStatusForItem, mode, pollIntervalSec, activeTargetId, isActiveTerminal]);
+
+  const syncBackgroundRef = useRef(syncBackgroundActiveHistory);
+  useEffect(() => {
+    syncBackgroundRef.current = syncBackgroundActiveHistory;
+  }, [syncBackgroundActiveHistory]);
+
+  const activeHistoryCount = useMemo(
+    () =>
+      history.filter((item) => item.lastStep !== "success" && item.lastStep !== "error").length,
+    [history]
+  );
+
+  // Automatic background sync every 10s for ALL active (non-terminal) history items
+  useEffect(() => {
+    if (!bgAutoSync || activeHistoryCount === 0) return;
+
+    const timer = setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void syncBackgroundRef.current();
+      }
+    }, 10000);
+
+    const handleVisible = () => {
+      if (document.visibilityState === "visible") {
+        void syncBackgroundRef.current();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisible);
+
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", handleVisible);
+    };
+  }, [bgAutoSync, activeHistoryCount]);
+
   // Browser tab title flashing when polling hits terminal state (stops automatically on focus/click)
   useEffect(() => {
     if (!flashingTitle) return;
@@ -478,6 +607,11 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
         const entry = initialEntries[index];
         const res = await fetchStatusForItem(entry.verificationId, entry.programId);
         const nextTrace = recordVerificationObservation(entry.verificationId, res.data);
+        saveCachedStatusResponse(entry.verificationId, res);
+        setResponseCacheMap((prev) => ({
+          ...prev,
+          [entry.verificationId.toLowerCase()]: res,
+        }));
         if (nextTrace) {
           setTraceMap((prev) => ({
             ...prev,
@@ -557,12 +691,29 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
         const res = await fetchStatusForItem(item.verificationId, item.programId, {
           skipTheme: true,
         });
+        const existingCached = responseCacheMap[item.verificationId.toLowerCase()];
+        const mergedRes: StatusProxyResponse = {
+          ...res,
+          theme: res.theme ?? existingCached?.theme ?? null,
+        };
+        saveCachedStatusResponse(item.verificationId, mergedRes);
+        setResponseCacheMap((prev) => ({
+          ...prev,
+          [item.verificationId.toLowerCase()]: mergedRes,
+        }));
         const nextTrace = recordVerificationObservation(item.verificationId, res.data);
         if (nextTrace) {
           setTraceMap((prev) => ({
             ...prev,
             [item.verificationId.toLowerCase()]: nextTrace,
           }));
+        }
+        if (
+          activeSingleQueryRef.current?.verificationId.toLowerCase() ===
+          item.verificationId.toLowerCase()
+        ) {
+          setSingleResult(mergedRes);
+          setSingleTrace(nextTrace);
         }
         const next = upsertHistoryRecord({
           verificationId: item.verificationId,
@@ -613,14 +764,64 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
     });
   }, [history, historyFilter, historySearch]);
 
-  const handleRecheckHistory = (item: TrackingHistoryItem) => {
+  const handleSelectHistory = (item: TrackingHistoryItem, forceRefresh = false) => {
     setMode("single");
+    setSingleError(null);
+    setTerminalToast(null);
+    setFlashingTitle(null);
+
     const displayValue = item.sourceUrl
       ? item.sourceUrl
       : item.programId
       ? `https://services.sheerid.com/verify/${item.programId}/?verificationId=${item.verificationId}`
       : item.verificationId;
     setSingleInput(displayValue);
+
+    const key = item.verificationId.toLowerCase();
+    const savedTrace = traceMap[key] ?? null;
+    const cachedRes =
+      responseCacheMap[key] ?? buildFallbackResponseFromTrace(item, savedTrace);
+    const isItemTerminal = item.lastStep === "success" || item.lastStep === "error";
+
+    // Instant 0ms switch using cached snapshot + fixed list position
+    queryGenerationRef.current += 1;
+    setSingleFirstTrackedAt(item.firstTrackedAt);
+    setSingleSourceUrl(item.sourceUrl);
+    activeSingleQueryRef.current = {
+      verificationId: item.verificationId,
+      programId: item.programId,
+      sourceUrl: item.sourceUrl,
+    };
+    setActiveTargetId(item.verificationId);
+
+    if (cachedRes) {
+      cachedThemeRef.current = cachedRes.theme;
+      setSingleResult(cachedRes);
+      setSingleTrace(savedTrace);
+      setSingleLoading(false);
+
+      if (isItemTerminal && !forceRefresh) {
+        // Terminal item already has complete final snapshot — 0ms instant view, zero redundant fetch
+        setPollIntervalSec(0);
+        return;
+      }
+
+      if (!isItemTerminal) {
+        setPollIntervalSec(preferredPollSec);
+        setCountdown(preferredPollSec || DEFAULT_POLL_INTERVAL_SEC);
+      }
+
+      // Silently revalidate in background (or force refresh when clicking refresh button)
+      void runSingleQuery({
+        verificationId: item.verificationId,
+        programId: item.programId,
+        sourceUrl: item.sourceUrl,
+        silent: !forceRefresh,
+      });
+      return;
+    }
+
+    // No cached snapshot yet -> fetch normally
     void runSingleQuery({
       verificationId: item.verificationId,
       programId: item.programId,
@@ -1041,7 +1242,30 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
               </span>
             </div>
             {history.length > 0 && (
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center justify-end gap-1.5">
+                {historyCounts.active > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setBgAutoSync((v) => !v)}
+                    title={
+                      bgAutoSync
+                        ? "已开启：所有进行中的记录每 10 秒后台自动更新进度条（点击暂停）"
+                        : "已暂停后台自动更新，点击恢复"
+                    }
+                    className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[10px] font-semibold transition active:scale-[0.97] ${
+                      bgAutoSync
+                        ? "border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100/70 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300"
+                        : "border-zinc-200 bg-zinc-100 text-zinc-500 hover:bg-zinc-200/70 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-400"
+                    }`}
+                  >
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        bgAutoSync ? "animate-pulse bg-emerald-500" : "bg-zinc-400"
+                      }`}
+                    />
+                    <span>{bgAutoSync ? "自动刷10s" : "已暂停"}</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => void handleRefreshAllHistory()}
@@ -1171,8 +1395,7 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
                 const isEditing = editingNoteId === item.verificationId;
                 const isActive =
                   mode === "single" &&
-                  singleResult?.verificationId.toLowerCase() ===
-                    item.verificationId.toLowerCase();
+                  activeTargetId?.toLowerCase() === item.verificationId.toLowerCase();
 
                 const savedTrace = traceMap[item.verificationId.toLowerCase()] ?? null;
                 let historyTimingTag: string | null = null;
@@ -1216,9 +1439,9 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
                     <div className="flex items-start justify-between gap-2">
                       <button
                         type="button"
-                        onClick={() => handleRecheckHistory(item)}
+                        onClick={() => handleSelectHistory(item, false)}
                         className="min-w-0 flex-1 text-left"
-                        title="点击加载并刷新该认证记录"
+                        title="点击立即切换查看该认证记录"
                       >
                         <div className="flex items-center gap-1.5">
                           <span className="truncate font-mono text-xs font-semibold text-zinc-900 dark:text-zinc-100">
@@ -1265,8 +1488,8 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
                       <div className="flex shrink-0 items-center gap-0.5">
                         <button
                           type="button"
-                          onClick={() => handleRecheckHistory(item)}
-                          title="一键复查"
+                          onClick={() => handleSelectHistory(item, true)}
+                          title="强制重新拉取最新状态"
                           className="rounded-md p-1.5 text-zinc-500 transition hover:bg-indigo-100/70 hover:text-indigo-700 active:scale-95 dark:hover:bg-indigo-500/20 dark:hover:text-indigo-300"
                         >
                           <RefreshCw className="h-3.5 w-3.5" />
