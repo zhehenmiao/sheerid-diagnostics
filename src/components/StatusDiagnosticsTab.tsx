@@ -194,6 +194,8 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
     programId: string | null;
     sourceUrl: string | null;
   } | null>(null);
+  const pollInFlightRef = useRef(false);
+  const [activeTargetId, setActiveTargetId] = useState<string | null>(null);
 
   useEffect(() => {
     setHistory(loadHistory());
@@ -204,7 +206,7 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
 
   const fetchStatusForItem = useCallback(
     async (verificationId: string, programId: string | null): Promise<StatusProxyResponse> => {
-      const qs = new URLSearchParams({ verificationId });
+      const qs = new URLSearchParams({ verificationId, _t: String(Date.now()) });
       if (programId) qs.set("programId", programId);
 
       try {
@@ -241,7 +243,12 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
       sourceUrl: string | null;
       silent?: boolean;
     }) => {
-      if (!params.silent) {
+      if (params.silent && pollInFlightRef.current) {
+        return;
+      }
+      if (params.silent) {
+        pollInFlightRef.current = true;
+      } else {
         setSingleLoading(true);
         setSingleError(null);
       }
@@ -254,43 +261,50 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
         programId: params.programId,
         sourceUrl: params.sourceUrl,
       };
+      setActiveTargetId(params.verificationId);
 
-      const res = await fetchStatusForItem(params.verificationId, params.programId);
-      const nextTrace = recordVerificationObservation(params.verificationId, res.data);
-      const step = res.data?.currentStep ?? null;
-      const isTerminal = step === "success" || step === "error";
+      try {
+        const res = await fetchStatusForItem(params.verificationId, params.programId);
+        const nextTrace = recordVerificationObservation(params.verificationId, res.data);
+        const step = res.data?.currentStep ?? null;
+        const isTerminal = step === "success" || step === "error";
 
-      setSingleResult(res);
-      setSingleTrace(nextTrace);
-      setSingleLoading(false);
+        setSingleResult(res);
+        setSingleTrace(nextTrace);
+        setSingleLoading(false);
 
-      if (isTerminal) {
-        setPollIntervalSec(0);
-        if (params.silent) {
-          const isSuccess = step === "success";
-          const toastMsg = isSuccess
-            ? "验证已通过（success）！已自动停止轮询并保留全部追踪记录。"
-            : "验证进入失败终态（error）！已自动停止轮询并锁定全部历史快照。";
-          setTerminalToast({ tone: isSuccess ? "success" : "danger", message: toastMsg });
-          setFlashingTitle(isSuccess ? "【✅ 已通过】SheerID 诊断平台" : "【⚠️ 终态失败】SheerID 诊断平台");
+        if (isTerminal) {
+          setPollIntervalSec(0);
+          if (params.silent) {
+            const isSuccess = step === "success";
+            const toastMsg = isSuccess
+              ? "验证已通过（success）！已自动停止轮询并保留全部追踪记录。"
+              : "验证进入失败终态（error）！已自动停止轮询并锁定全部历史快照。";
+            setTerminalToast({ tone: isSuccess ? "success" : "danger", message: toastMsg });
+            setFlashingTitle(isSuccess ? "【✅ 已通过】SheerID 诊断平台" : "【⚠️ 终态失败】SheerID 诊断平台");
+          }
+        } else if (!params.silent) {
+          const nextInterval = res.ok ? preferredPollSec : 0;
+          setPollIntervalSec(nextInterval);
+          setCountdown(nextInterval || DEFAULT_POLL_INTERVAL_SEC);
+        } else {
+          setCountdown(pollIntervalSec || DEFAULT_POLL_INTERVAL_SEC);
         }
-      } else if (!params.silent) {
-        const nextInterval = res.ok ? preferredPollSec : 0;
-        setPollIntervalSec(nextInterval);
-        setCountdown(nextInterval || DEFAULT_POLL_INTERVAL_SEC);
-      } else {
-        setCountdown(pollIntervalSec || DEFAULT_POLL_INTERVAL_SEC);
-      }
 
-      const nextHistory = upsertHistoryRecord({
-        verificationId: params.verificationId,
-        programId: res.programId ?? params.programId,
-        lastStep: res.data?.currentStep ?? (res.ok ? null : "error"),
-        country: res.data?.country ?? res.theme?.countries?.[0] ?? null,
-        programName: res.theme?.programName ?? res.theme?.brandName ?? null,
-        sourceUrl: params.sourceUrl,
-      });
-      setHistory(nextHistory);
+        const nextHistory = upsertHistoryRecord({
+          verificationId: params.verificationId,
+          programId: res.programId ?? params.programId,
+          lastStep: res.data?.currentStep ?? (res.ok ? null : "error"),
+          country: res.data?.country ?? res.theme?.countries?.[0] ?? null,
+          programName: res.theme?.programName ?? res.theme?.brandName ?? null,
+          sourceUrl: params.sourceUrl,
+        });
+        setHistory(nextHistory);
+      } finally {
+        if (params.silent) {
+          pollInFlightRef.current = false;
+        }
+      }
     },
     [fetchStatusForItem, pollIntervalSec, preferredPollSec]
   );
@@ -314,16 +328,23 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
     });
   };
 
-  // High-frequency auto-polling effect for single mode
+  const runSingleQueryRef = useRef(runSingleQuery);
   useEffect(() => {
-    if (pollIntervalSec <= 0 || mode !== "single" || !activeSingleQueryRef.current) return;
+    runSingleQueryRef.current = runSingleQuery;
+  }, [runSingleQuery]);
+
+  // High-frequency auto-polling effect for single mode (keyed on state activeTargetId, never a ref!)
+  useEffect(() => {
+    if (pollIntervalSec <= 0 || mode !== "single" || !activeTargetId) return;
+
+    setCountdown(pollIntervalSec);
 
     const timer = setInterval(() => {
       setCountdown((prev) => {
         if (prev <= 1) {
           const target = activeSingleQueryRef.current;
           if (target) {
-            void runSingleQuery({ ...target, silent: true });
+            void runSingleQueryRef.current({ ...target, silent: true });
           }
           return pollIntervalSec;
         }
@@ -331,8 +352,20 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
       });
     }, 1000);
 
-    return () => clearInterval(timer);
-  }, [pollIntervalSec, mode, runSingleQuery]);
+    // Also refresh immediately when user switches back to this browser tab
+    const handleVisible = () => {
+      if (document.visibilityState === "visible" && activeSingleQueryRef.current) {
+        void runSingleQueryRef.current({ ...activeSingleQueryRef.current, silent: true });
+        setCountdown(pollIntervalSec);
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisible);
+
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", handleVisible);
+    };
+  }, [pollIntervalSec, mode, activeTargetId]);
 
   // Browser tab title flashing when polling hits terminal state (stops automatically on focus/click)
   useEffect(() => {

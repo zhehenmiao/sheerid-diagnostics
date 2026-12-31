@@ -163,6 +163,12 @@ export const DIAGNOSTIC_CODE_DICTIONARY: Record<string, DiagnosticDictionaryEntr
     severity: "danger",
     advice: "上传文件中的学校名称与表单选择的学校不匹配（含分校/附属学院差异），请使用「学校库查询」确认精确校名。",
   },
+  DOCUMENT_LIKELY_FRAUD: {
+    code: "DOCUMENT_LIKELY_FRAUD",
+    title: "触发材料真实性/篡改风控",
+    severity: "danger",
+    advice: "系统检测到文件疑似 P 图、模板伪造或元数据异常。请直接从教务系统导出原始 PDF 或拍摄真实纸质原件。",
+  },
   DOCUMENT_LIKELY_FRAUDULENT: {
     code: "DOCUMENT_LIKELY_FRAUDULENT",
     title: "触发材料真实性/篡改风控",
