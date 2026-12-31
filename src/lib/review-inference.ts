@@ -672,20 +672,31 @@ export function computeStepTimings(
 
   // Add live dwell time for the currently active non-terminal step (non-pending steps)
   const latestEvent = auditHistory.length > 0 ? auditHistory[auditHistory.length - 1] : null;
+  const prevAuditEvent = auditHistory.length > 1 ? auditHistory[auditHistory.length - 2] : null;
   const activeIdx = stepToMilestoneIndex(currentStep);
   if (!isTerminal && activeIdx >= 0 && activeIdx !== 3) {
-    const refStart =
-      latestEvent?.apiUpdatedMs ??
-      updatedMs ??
-      latestEvent?.observedAt ??
-      options?.firstTrackedAt ??
-      null;
+    // Only trust latestEvent.apiUpdatedMs if SheerID actually advanced `updated` for this step;
+    // when SheerID keeps `updated` unchanged (e.g. pending -> docUpload rejection), use observedAt
+    // so we never double-count the previous step's review duration into docUpload!
+    const apiUpdatedIsFreshForLatestStep =
+      latestEvent !== null &&
+      latestEvent.apiUpdatedMs !== null &&
+      (prevAuditEvent === null ||
+        prevAuditEvent.apiUpdatedMs === null ||
+        latestEvent.apiUpdatedMs > prevAuditEvent.apiUpdatedMs);
+
+    const refStart = apiUpdatedIsFreshForLatestStep
+      ? latestEvent!.apiUpdatedMs!
+      : latestEvent?.observedAt ??
+        (auditHistory.length === 0 ? updatedMs : null) ??
+        options?.firstTrackedAt ??
+        null;
+
     if (refStart !== null) {
       const liveDelta = Math.max(0, nowMs - refStart);
-      const src: "api_updated" | "local_observed" =
-        latestEvent?.apiUpdatedMs !== null || updatedMs !== null
-          ? "api_updated"
-          : "local_observed";
+      const src: "api_updated" | "local_observed" = apiUpdatedIsFreshForLatestStep
+        ? "api_updated"
+        : "local_observed";
       buckets[activeIdx].durationMs = (buckets[activeIdx].durationMs ?? 0) + liveDelta;
       buckets[activeIdx].isLive = true;
       buckets[activeIdx].visitCount = Math.max(1, buckets[activeIdx].visitCount);
