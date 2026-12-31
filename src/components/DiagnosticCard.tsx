@@ -144,11 +144,12 @@ export function DiagnosticCard({
   const currentStep = data?.currentStep ?? (result.ok ? null : "error");
   const isTerminalStep = currentStep === "success" || currentStep === "error";
 
+  // Stop the 1s live timer completely once verification reaches terminal state (success / error)
   useEffect(() => {
-    if (compact && isTerminalStep) return;
+    if (isTerminalStep) return;
     const timer = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, [compact, isTerminalStep]);
+  }, [isTerminalStep]);
 
   const stepInfo = getStepInfo(currentStep);
 
@@ -158,7 +159,10 @@ export function DiagnosticCard({
   const createdFormatted = formatTimestamp(data?.created);
   const updatedFormatted = formatTimestamp(data?.updated);
   const firstTrackedFormatted = formatTimestamp(firstTrackedAt);
-  const monitoredDuration = formatDurationMs(nowMs - firstTrackedAt);
+  const terminalEndMs = isTerminalStep
+    ? trace?.lastObservedAt ?? Date.parse(result.fetchedAt) ?? nowMs
+    : nowMs;
+  const monitoredDuration = formatDurationMs(terminalEndMs - firstTrackedAt);
 
   const rounds = trace?.rounds ?? [];
   const snapshots = trace?.snapshots ?? [];
@@ -443,11 +447,14 @@ export function DiagnosticCard({
     }
 
     const startMs = getAuditEventStartMs(event, chronoIdx);
+    const isDirectNonPendingError =
+      (event.eventType === "limit_locked" || event.eventType === "failed") &&
+      event.prevStep !== "pending";
     const syntheticRound: VerificationRoundRecord = {
       roundNumber: event.roundNumber,
       startedAt: startMs,
       endedAt: event.inProgress ? null : event.apiUpdatedMs ?? event.observedAt,
-      durationMs: event.reviewDurationMs,
+      durationMs: isDirectNonPendingError ? null : event.reviewDurationMs,
       fromStep: event.prevStep ?? event.currentStep,
       toStep: event.inProgress ? null : event.currentStep,
       inProgress: Boolean(event.inProgress),
@@ -507,37 +514,50 @@ export function DiagnosticCard({
           <CopyBadgeButton value={result.verificationId} />
 
           {onChangePollInterval && !compact && (
-            <div className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-800">
-              <Timer
-                className={`h-3.5 w-3.5 shrink-0 ${
-                  pollIntervalSec > 0
-                    ? "text-indigo-600 dark:text-indigo-400"
-                    : "text-zinc-400"
+            isTerminalStep ? (
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium ${
+                  currentStep === "success"
+                    ? "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300"
+                    : "border-zinc-200 bg-zinc-100 text-zinc-500 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-400"
                 }`}
-              />
-              <select
-                aria-label="自动轮询频率"
-                value={pollIntervalSec}
-                onChange={(e) => onChangePollInterval(Number(e.target.value))}
-                className="bg-transparent text-xs font-medium text-zinc-700 focus:outline-none dark:text-zinc-200"
               >
-                {POLL_INTERVAL_OPTIONS.map((opt) => (
-                  <option
-                    key={opt.value}
-                    value={opt.value}
-                    className="bg-white text-zinc-900 dark:bg-zinc-900 dark:text-zinc-100"
-                  >
-                    {opt.value === 0 ? "轮询：关闭" : `轮询：${opt.label}`}
-                  </option>
-                ))}
-              </select>
-              {pollIntervalSec > 0 && !isTerminalStep && (
-                <span className="inline-flex items-center gap-1 rounded bg-indigo-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-indigo-700 tabular-nums dark:bg-indigo-500/20 dark:text-indigo-300">
-                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-indigo-500" />
-                  {pollCountdownSec ?? pollIntervalSec}s
-                </span>
-              )}
-            </div>
+                <Timer className="h-3.5 w-3.5" />
+                <span>{currentStep === "success" ? "已通过 · 已停止监控" : "已达终态 · 已停止监控"}</span>
+              </span>
+            ) : (
+              <div className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-800">
+                <Timer
+                  className={`h-3.5 w-3.5 shrink-0 ${
+                    pollIntervalSec > 0
+                      ? "text-indigo-600 dark:text-indigo-400"
+                      : "text-zinc-400"
+                  }`}
+                />
+                <select
+                  aria-label="自动轮询频率"
+                  value={pollIntervalSec}
+                  onChange={(e) => onChangePollInterval(Number(e.target.value))}
+                  className="bg-transparent text-xs font-medium text-zinc-700 focus:outline-none dark:text-zinc-200"
+                >
+                  {POLL_INTERVAL_OPTIONS.map((opt) => (
+                    <option
+                      key={opt.value}
+                      value={opt.value}
+                      className="bg-white text-zinc-900 dark:bg-zinc-900 dark:text-zinc-100"
+                    >
+                      {opt.value === 0 ? "轮询：关闭" : `轮询：${opt.label}`}
+                    </option>
+                  ))}
+                </select>
+                {pollIntervalSec > 0 && (
+                  <span className="inline-flex items-center gap-1 rounded bg-indigo-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-indigo-700 tabular-nums dark:bg-indigo-500/20 dark:text-indigo-300">
+                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-indigo-500" />
+                    {pollCountdownSec ?? pollIntervalSec}s
+                  </span>
+                )}
+              </div>
+            )
           )}
 
           {onRefresh && (
@@ -724,7 +744,9 @@ export function DiagnosticCard({
                         <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-current" />
                       )}
                       <span>
-                        第 {rr.roundNumber} 轮审核：{formatCompactDuration(rr.durationMs)}
+                        {rr.durationMs !== null
+                          ? `第 ${rr.roundNumber} 轮审核：${formatCompactDuration(rr.durationMs)}`
+                          : `第 ${rr.roundNumber} 轮`}
                       </span>
                       <span className="font-sans text-[10px] font-medium opacity-85">
                         ({rr.outcomeLabel})
@@ -927,8 +949,16 @@ export function DiagnosticCard({
                   </dd>
                 </div>
                 <div className="mt-1.5 flex items-center justify-between gap-2">
-                  <dt className="text-zinc-500 dark:text-zinc-400">已连续监控时长</dt>
-                  <dd className="font-mono font-semibold text-indigo-600 tabular-nums dark:text-indigo-400">
+                  <dt className="text-zinc-500 dark:text-zinc-400">
+                    {isTerminalStep ? "累计监控时长（已停止）" : "已连续监控时长"}
+                  </dt>
+                  <dd
+                    className={`font-mono font-semibold tabular-nums ${
+                      isTerminalStep
+                        ? "text-zinc-600 dark:text-zinc-400"
+                        : "text-indigo-600 dark:text-indigo-400"
+                    }`}
+                  >
                     {monitoredDuration}
                   </dd>
                 </div>
@@ -1150,7 +1180,12 @@ export function DiagnosticCard({
                 <div className="rounded-lg border border-zinc-200/90 bg-white px-3 py-2.5 dark:border-zinc-800 dark:bg-zinc-900/80">
                   <div className="text-[11px] text-zinc-500 dark:text-zinc-400">当前追踪模式</div>
                   <div className="mt-1.5 flex items-center gap-1.5 text-xs font-semibold">
-                    {pollIntervalSec > 0 && !isTerminalStep ? (
+                    {isTerminalStep ? (
+                      <>
+                        <span className="h-2 w-2 rounded-full bg-zinc-400" />
+                        <span className="text-zinc-500 dark:text-zinc-400">已终态（停止监控）</span>
+                      </>
+                    ) : pollIntervalSec > 0 ? (
                       <>
                         <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-500" />
                         <span className="text-emerald-700 dark:text-emerald-400">
@@ -1197,7 +1232,12 @@ export function DiagnosticCard({
                   const prevStepInfo = event.prevStep ? getStepInfo(event.prevStep) : null;
                   const curStepInfo = getStepInfo(event.currentStep);
                   const eventStartMs = getAuditEventStartMs(event, chronoIdx);
-                  const liveElapsed = event.inProgress
+                  const isDirectNonPendingError =
+                    (event.eventType === "limit_locked" || event.eventType === "failed") &&
+                    event.prevStep !== "pending";
+                  const liveElapsed = isDirectNonPendingError
+                    ? null
+                    : event.inProgress
                     ? Math.max(0, nowMs - eventStartMs)
                     : event.reviewDurationMs;
 

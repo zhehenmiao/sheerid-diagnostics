@@ -504,11 +504,14 @@ export function computeNextTraceState(
         errorIds: [],
       });
     } else if (step === "error") {
+      // Transitioning directly from docUpload/collect -> error (without observing `pending`)
+      // means `elapsed` includes user document-preparation wait time, NOT SheerID review time!
+      // Record durationMs as null so we never mislabel user wait time as "审核耗时".
       trace.rounds.push({
         roundNumber: trace.rounds.length + 1,
-        startedAt: boundStart,
-        endedAt: boundEnd,
-        durationMs: elapsed.ms ?? Math.max(0, boundEnd - boundStart),
+        startedAt: nowMs,
+        endedAt: nowMs,
+        durationMs: null,
         fromStep: prevSnap.step,
         toStep: "error",
         inProgress: false,
@@ -627,14 +630,16 @@ export function computeNextTraceState(
       eventType = "limit_locked";
       roundNumber = Math.max(1, priorRejections + 1, rejCount ?? 1);
       eventLabel = "达到上限锁死（无法继续补件）";
-      reviewDurationMs = closedRoundDurationMs ?? elapsed.ms;
-      durationSource = closedRoundDurationSource ?? elapsed.source;
+      // Only attribute review duration when coming directly out of `pending`;
+      // if coming from `docUpload`, elapsed time was user prep time, not review time.
+      reviewDurationMs = prevStep === "pending" ? closedRoundDurationMs ?? elapsed.ms : null;
+      durationSource = prevStep === "pending" ? closedRoundDurationSource ?? elapsed.source : null;
     } else if (step === "error") {
       eventType = "failed";
       roundNumber = Math.max(1, trace.rounds.length || 1);
       eventLabel = "验证异常失败";
-      reviewDurationMs = closedRoundDurationMs ?? elapsed.ms;
-      durationSource = closedRoundDurationSource ?? elapsed.source;
+      reviewDurationMs = prevStep === "pending" ? closedRoundDurationMs ?? elapsed.ms : null;
+      durationSource = prevStep === "pending" ? closedRoundDurationSource ?? elapsed.source : null;
     } else {
       eventType = "step_changed";
       eventLabel = `状态流转：${getStepInfo(prevStep).shortLabel} → ${getStepInfo(step).shortLabel}`;

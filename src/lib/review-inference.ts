@@ -223,13 +223,16 @@ export function inferReviewMode(
       const reasonDetail = roundSystemErr
         ? `命中系统级风控/次数规则（${roundSystemErr}），由规则引擎自动拦截，未进入人工审核`
         : `耗时仅 ${Math.max(0, Math.round((durationMs ?? 0) / 1000))} 秒，耗时极短且符合规则引擎自动拦截特征，未进入人工审核`;
+      // When blocked by system rule directly from docUpload/collect (not pending), omit misleading wait duration
+      const showDuration =
+        roundRecord.fromStep === "pending" || !roundSystemErr ? durationMs : null;
       return {
         label: "系统风控 / 规则引擎秒拦",
         type: "auto_rule",
         confidence: "极高",
         reason: reasonDetail,
-        durationMs,
-        durationText,
+        durationMs: showDuration,
+        durationText: showDuration !== null ? formatCompactDuration(showDuration) : null,
         isPostHoc: false,
       };
     }
@@ -648,7 +651,11 @@ export function computeStepTimings(
   const reviewRounds: ReviewRoundTimingSummary[] = [];
   if (rounds.length > 0) {
     for (const r of rounds) {
-      const dur = r.inProgress
+      // Skip non-pending instant error locks (e.g. docUpload -> docReviewLimitExceeded) from review duration sum
+      const isDirectNonPendingError = r.toStep === "error" && r.fromStep !== "pending";
+      const dur = isDirectNonPendingError
+        ? null
+        : r.inProgress
         ? Math.max(0, nowMs - r.startedAt)
         : r.durationMs ??
           (r.endedAt !== null ? Math.max(0, r.endedAt - r.startedAt) : null);
@@ -663,7 +670,7 @@ export function computeStepTimings(
           outcomeLabel = "被拒补件";
           outcomeTone = "warning";
         } else if (r.toStep === "error") {
-          outcomeLabel = "失败/锁死";
+          outcomeLabel = isDirectNonPendingError ? "触发上限锁死" : "失败/锁死";
           outcomeTone = "danger";
         } else {
           outcomeLabel = r.toStep ?? "完成";

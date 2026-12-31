@@ -379,9 +379,12 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
     runSingleQueryRef.current = runSingleQuery;
   }, [runSingleQuery]);
 
-  // High-frequency auto-polling effect for single mode (keyed on state activeTargetId, never a ref!)
+  // High-frequency auto-polling effect for single mode (hard-stopped on terminal success/error!)
+  const activeStep = singleResult?.data?.currentStep ?? null;
+  const isActiveTerminal = activeStep === "success" || activeStep === "error";
+
   useEffect(() => {
-    if (pollIntervalSec <= 0 || mode !== "single" || !activeTargetId) return;
+    if (pollIntervalSec <= 0 || mode !== "single" || !activeTargetId || isActiveTerminal) return;
 
     setCountdown(pollIntervalSec);
 
@@ -398,7 +401,7 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
       });
     }, 1000);
 
-    // Also refresh immediately when user switches back to this browser tab
+    // Also refresh immediately when user switches back to this browser tab (only while non-terminal)
     const handleVisible = () => {
       if (document.visibilityState === "visible" && activeSingleQueryRef.current) {
         void runSingleQueryRef.current({ ...activeSingleQueryRef.current, silent: true });
@@ -411,7 +414,7 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
       clearInterval(timer);
       document.removeEventListener("visibilitychange", handleVisible);
     };
-  }, [pollIntervalSec, mode, activeTargetId]);
+  }, [pollIntervalSec, mode, activeTargetId, isActiveTerminal]);
 
   // Browser tab title flashing when polling hits terminal state (stops automatically on focus/click)
   useEffect(() => {
@@ -539,15 +542,18 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
   };
 
   const handleRefreshAllHistory = async () => {
-    if (history.length === 0 || refreshingAllHistory) return;
+    // Only refresh active (non-terminal) items — never keep polling already-finished/locked links
+    const activeItems = history.filter(
+      (item) => item.lastStep !== "success" && item.lastStep !== "error"
+    );
+    if (activeItems.length === 0 || refreshingAllHistory) return;
     setRefreshingAllHistory(true);
-    const snapshotList = [...history];
     let cursor = 0;
     const concurrency = 3;
 
     const worker = async () => {
-      while (cursor < snapshotList.length) {
-        const item = snapshotList[cursor++];
+      while (cursor < activeItems.length) {
+        const item = activeItems[cursor++];
         const res = await fetchStatusForItem(item.verificationId, item.programId, {
           skipTheme: true,
         });
@@ -570,7 +576,7 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
       }
     };
 
-    await Promise.all(Array.from({ length: Math.min(concurrency, snapshotList.length) }, worker));
+    await Promise.all(Array.from({ length: Math.min(concurrency, activeItems.length) }, worker));
     setRefreshingAllHistory(false);
   };
 
@@ -1039,14 +1045,24 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
                 <button
                   type="button"
                   onClick={() => void handleRefreshAllHistory()}
-                  disabled={refreshingAllHistory}
-                  title="批量刷新所有历史记录的最新状态"
-                  className="inline-flex items-center gap-1 rounded-md border border-zinc-200 bg-zinc-50 px-2 py-1 text-[11px] font-medium text-zinc-600 transition hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700 active:scale-[0.97] disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:border-indigo-500/40 dark:hover:text-indigo-300"
+                  disabled={refreshingAllHistory || historyCounts.active === 0}
+                  title={
+                    historyCounts.active === 0
+                      ? "所有记录均已到达终态（已通过/已失败），无需继续监控"
+                      : `批量刷新 ${historyCounts.active} 条进行中的记录（已自动跳过终态记录）`
+                  }
+                  className="inline-flex items-center gap-1 rounded-md border border-zinc-200 bg-zinc-50 px-2 py-1 text-[11px] font-medium text-zinc-600 transition hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:border-indigo-500/40 dark:hover:text-indigo-300"
                 >
                   <RefreshCw
                     className={`h-3 w-3 ${refreshingAllHistory ? "animate-spin" : ""}`}
                   />
-                  <span>{refreshingAllHistory ? "刷新中" : "全部刷新"}</span>
+                  <span>
+                    {refreshingAllHistory
+                      ? "刷新中"
+                      : historyCounts.active > 0
+                      ? `刷新进行中(${historyCounts.active})`
+                      : "均已终态"}
+                  </span>
                 </button>
                 <button
                   type="button"
@@ -1161,14 +1177,18 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
                 const savedTrace = traceMap[item.verificationId.toLowerCase()] ?? null;
                 let historyTimingTag: string | null = null;
                 if (savedTrace) {
+                  // Find the latest real review round (skipping direct docUpload -> error limit-lock without pending)
+                  const realReviewRounds = savedTrace.rounds.filter(
+                    (r) => !(r.toStep === "error" && r.fromStep !== "pending")
+                  );
                   const lastRound =
-                    savedTrace.rounds.length > 0
-                      ? savedTrace.rounds[savedTrace.rounds.length - 1]
+                    realReviewRounds.length > 0
+                      ? realReviewRounds[realReviewRounds.length - 1]
                       : null;
-                  if (lastRound && lastRound.inProgress) {
+                  if (lastRound && lastRound.inProgress && item.lastStep === "pending") {
                     historyTimingTag = `第${lastRound.roundNumber}轮审中`;
                   } else if (lastRound && !lastRound.inProgress && lastRound.durationMs !== null) {
-                    historyTimingTag = `审 ${formatCompactDuration(lastRound.durationMs)}`;
+                    historyTimingTag = `末轮审 ${formatCompactDuration(lastRound.durationMs)}`;
                   } else if (item.lastStep === "success" || item.lastStep === "error") {
                     const lastEv =
                       savedTrace.auditHistory && savedTrace.auditHistory.length > 0
