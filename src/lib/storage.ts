@@ -1,8 +1,12 @@
 import { parseApiTimestampMs } from "./review-inference";
+import { getStepInfo } from "./sheerid-dictionaries";
 import type {
+  AuditEventType,
+  AuditHistoryEvent,
+  AuditSummaryStats,
+  MetricSourceTag,
   TrackingHistoryItem,
   VerificationRawResponse,
-  VerificationRoundRecord,
   VerificationSnapshot,
   VerificationTraceState,
 } from "./sheerid-types";
@@ -13,6 +17,12 @@ const TRACES_KEY = "sheerid_diag_traces_v1";
 const MAX_HISTORY = 50;
 const MAX_TRACES = 60;
 const MAX_SNAPSHOTS_PER_TRACE = 80;
+const MAX_AUDIT_EVENTS_PER_TRACE = 60;
+
+const LIMIT_LOCK_ERROR_IDS = new Set([
+  "docReviewLimitExceeded",
+  "verificationLimitExceeded",
+]);
 
 function isBrowser(): boolean {
   return typeof window !== "undefined" && typeof window.localStorage !== "undefined";
@@ -122,22 +132,508 @@ export function clearHistory(): TrackingHistoryItem[] {
   return [];
 }
 
-function normalizeReasons(data: VerificationRawResponse): string[] {
-  if (!Array.isArray(data.rejectionReasons)) return [];
-  return data.rejectionReasons
-    .map((item) => {
-      if (typeof item === "string") return item.trim();
-      if (item && typeof item === "object") {
-        return String(item.code || item.reason || item.message || "").trim();
-      }
-      return "";
-    })
-    .filter(Boolean);
+/**
+ * Defensively extracts native rejection count from either `docUploadRejectionCount`
+ * or `rejectionCount`.
+ */
+export function extractNativeRejectionCount(data: VerificationRawResponse): number | null {
+  if (typeof data.docUploadRejectionCount === "number" && Number.isFinite(data.docUploadRejectionCount)) {
+    return data.docUploadRejectionCount;
+  }
+  if (typeof data.rejectionCount === "number" && Number.isFinite(data.rejectionCount)) {
+    return data.rejectionCount;
+  }
+  return null;
 }
 
-function normalizeErrors(data: VerificationRawResponse): string[] {
+/**
+ * Defensively extracts and deduplicates rejection reasons from both
+ * `rejectionReasons` and `docUploadRejectionReasons`.
+ */
+export function extractNativeRejectionReasons(data: VerificationRawResponse): string[] {
+  const rawList = [
+    ...(Array.isArray(data.rejectionReasons) ? data.rejectionReasons : []),
+    ...(Array.isArray(data.docUploadRejectionReasons) ? data.docUploadRejectionReasons : []),
+  ];
+
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of rawList) {
+    let code = "";
+    if (typeof item === "string") {
+      code = item.trim();
+    } else if (item && typeof item === "object") {
+      code = String(item.code || item.reason || item.message || "").trim();
+    }
+    if (code && !seen.has(code)) {
+      seen.add(code);
+      out.push(code);
+    }
+  }
+  return out;
+}
+
+export function extractNativeErrorIds(data: VerificationRawResponse): string[] {
   if (!Array.isArray(data.errorIds)) return [];
-  return data.errorIds.map((e) => String(e).trim()).filter(Boolean);
+  return Array.from(
+    new Set(data.errorIds.map((e) => String(e).trim()).filter(Boolean))
+  );
+}
+
+function hasLimitLockError(errorIds: string[]): boolean {
+  return errorIds.some((e) => {
+    for (const k of LIMIT_LOCK_ERROR_IDS) {
+      if (e.toLowerCase() === k.toLowerCase()) return true;
+    }
+    return false;
+  });
+}
+
+function computeAuditSummary(
+  auditHistory: AuditHistoryEvent[],
+  latestStep: string,
+  latestApiRejCount: number | null,
+  latestReasons: string[],
+  latestErrorIds: string[]
+): AuditSummaryStats {
+  // Highest native API rejection count ever observed across snapshots
+  let maxApiRej: number | null = latestApiRejCount;
+  for (const ev of auditHistory) {
+    if (ev.docUploadRejectionCount !== null) {
+      maxApiRej =
+        maxApiRej === null
+          ? ev.docUploadRejectionCount
+          : Math.max(maxApiRej, ev.docUploadRejectionCount);
+    }
+  }
+
+  // Local submission events: entering pending + fast_rejected in docUpload (submitted & rejected between polls)
+  const pendingEntries = auditHistory.filter(
+    (ev) => ev.eventType === "submitted" || (ev.eventType === "initial_observed" && ev.currentStep === "pending")
+  ).length;
+  const fastRejects = auditHistory.filter((ev) => ev.eventType === "fast_rejected").length;
+  const localSubmissions = pendingEntries + fastRejects;
+
+  // Local rejection events captured
+  const localRejections = auditHistory.filter(
+    (ev) =>
+      ev.eventType === "rejected" ||
+      ev.eventType === "fast_rejected" ||
+      (ev.eventType === "limit_locked" && ev.prevStep === "pending")
+  ).length;
+
+  const isCurrentlyPending = latestStep === "pending";
+  const apiImpliedSubmissions =
+    maxApiRej !== null ? maxApiRej + (isCurrentlyPending ? 1 : 0) : 0;
+
+  let totalSubmissions = Math.max(localSubmissions, apiImpliedSubmissions);
+  // If we observed terminal success via docUpload (or error after pending) without pending counted
+  if (totalSubmissions === 0 && latestStep === "docUpload" && latestReasons.length > 0) {
+    totalSubmissions = 1;
+  }
+
+  const submissionsSource: MetricSourceTag =
+    maxApiRej !== null && apiImpliedSubmissions > localSubmissions
+      ? "接口原生"
+      : maxApiRej !== null && localSubmissions > 0
+      ? "接口+本地"
+      : "本地追踪";
+
+  const totalRejections = Math.max(
+    maxApiRej ?? 0,
+    localRejections,
+    latestStep === "docUpload" && latestReasons.length > 0 ? 1 : 0
+  );
+
+  const rejectionsSource: MetricSourceTag =
+    maxApiRej !== null && maxApiRej >= localRejections
+      ? localRejections > 0
+        ? "接口+本地"
+        : "接口原生"
+      : "本地追踪";
+
+  const resubmissions = totalSubmissions > 1 ? totalSubmissions - 1 : 0;
+
+  const onlyOneEvent = auditHistory.length <= 1;
+  const isAlreadyTerminalOnFirstSight =
+    onlyOneEvent && (latestStep === "error" || latestStep === "success");
+  const isAlreadyRejectedWithoutPriorHistory =
+    onlyOneEvent &&
+    ((maxApiRej !== null && maxApiRej > 0) ||
+      (latestStep === "docUpload" && latestReasons.length > 0) ||
+      hasLimitLockError(latestErrorIds));
+
+  const hasMissingPriorHistory =
+    isAlreadyTerminalOnFirstSight ||
+    isAlreadyRejectedWithoutPriorHistory ||
+    (maxApiRej !== null && maxApiRej > localRejections && auditHistory.length <= 1);
+
+  return {
+    totalSubmissions,
+    submissionsSource,
+    resubmissions,
+    totalRejections,
+    rejectionsSource,
+    apiRejectionCount: maxApiRej,
+    localRejectionCount: localRejections,
+    isPostHoc: isAlreadyTerminalOnFirstSight || isAlreadyRejectedWithoutPriorHistory,
+    hasMissingPriorHistory,
+  };
+}
+
+/**
+ * Pure state-machine transition function (also directly unit-testable without DOM/localStorage).
+ */
+export function computeNextTraceState(
+  existing: VerificationTraceState | null,
+  verificationId: string,
+  data: VerificationRawResponse,
+  nowMs: number = Date.now()
+): VerificationTraceState {
+  const step = data.currentStep ?? "unknown";
+  const rejCount = extractNativeRejectionCount(data);
+  const reasons = extractNativeRejectionReasons(data);
+  const errors = extractNativeErrorIds(data);
+  const apiCreatedMs = parseApiTimestampMs(data.created);
+  const apiUpdatedMs = parseApiTimestampMs(data.updated);
+
+  // Safely hydrate older stored traces that predate auditHistory/summary
+  const trace: VerificationTraceState = existing
+    ? {
+        ...existing,
+        lastObservedAt: nowMs,
+        snapshots: [...(existing.snapshots ?? [])],
+        rounds: (existing.rounds ?? []).map((r) => ({ ...r })),
+        auditHistory: (existing.auditHistory ?? []).map((e) => ({ ...e })),
+        summary: existing.summary ?? {
+          totalSubmissions: 0,
+          submissionsSource: "本地追踪",
+          resubmissions: 0,
+          totalRejections: 0,
+          rejectionsSource: "本地追踪",
+          apiRejectionCount: null,
+          localRejectionCount: 0,
+          isPostHoc: false,
+          hasMissingPriorHistory: false,
+        },
+      }
+    : {
+        verificationId,
+        firstObservedAt: nowMs,
+        lastObservedAt: nowMs,
+        snapshots: [],
+        rounds: [],
+        auditHistory: [],
+        summary: {
+          totalSubmissions: 0,
+          submissionsSource: "本地追踪",
+          resubmissions: 0,
+          totalRejections: 0,
+          rejectionsSource: "本地追踪",
+          apiRejectionCount: null,
+          localRejectionCount: 0,
+          isPostHoc: false,
+          hasMissingPriorHistory: false,
+        },
+      };
+
+  const prevSnap = trace.snapshots.length > 0 ? trace.snapshots[trace.snapshots.length - 1] : null;
+  const prevEvent =
+    trace.auditHistory.length > 0 ? trace.auditHistory[trace.auditHistory.length - 1] : null;
+
+  const prevStep = prevSnap?.step ?? prevEvent?.currentStep ?? null;
+  const prevRejCount = prevSnap?.docUploadRejectionCount ?? prevEvent?.docUploadRejectionCount ?? null;
+  const prevUpdatedMs = prevSnap?.apiUpdatedMs ?? prevEvent?.apiUpdatedMs ?? null;
+
+  const stepChanged = prevStep !== null && prevStep !== step;
+  const updatedChanged =
+    prevUpdatedMs !== null && apiUpdatedMs !== null && apiUpdatedMs !== prevUpdatedMs;
+  const rejCountIncreased =
+    rejCount !== null && (prevRejCount === null ? rejCount > 0 : rejCount > prevRejCount);
+  const reasonsChanged =
+    prevSnap !== null &&
+    JSON.stringify(prevSnap.rejectionReasons) !== JSON.stringify(reasons);
+  const errorsChanged =
+    prevSnap !== null && JSON.stringify(prevSnap.errorIds) !== JSON.stringify(errors);
+
+  const isFirstObservation = prevSnap === null || prevEvent === null;
+  const shouldRecordChange =
+    isFirstObservation ||
+    stepChanged ||
+    updatedChanged ||
+    rejCountIncreased ||
+    reasonsChanged ||
+    errorsChanged;
+
+  const snapshot: VerificationSnapshot = {
+    observedAt: nowMs,
+    step,
+    docUploadRejectionCount: rejCount,
+    rejectionReasons: reasons,
+    errorIds: errors,
+    apiUpdatedMs,
+  };
+
+  if (shouldRecordChange) {
+    trace.snapshots.push(snapshot);
+    if (trace.snapshots.length > MAX_SNAPSHOTS_PER_TRACE) {
+      trace.snapshots = trace.snapshots.slice(-MAX_SNAPSHOTS_PER_TRACE);
+    }
+  }
+
+  // Helper: compute elapsed review duration between previous event and now
+  const computeElapsedFromPrev = (): {
+    ms: number | null;
+    source: "api_updated" | "local_observed" | null;
+  } => {
+    if (!prevEvent) return { ms: null, source: null };
+    if (
+      prevEvent.apiUpdatedMs !== null &&
+      apiUpdatedMs !== null &&
+      apiUpdatedMs > prevEvent.apiUpdatedMs
+    ) {
+      return { ms: apiUpdatedMs - prevEvent.apiUpdatedMs, source: "api_updated" };
+    }
+    return { ms: Math.max(0, nowMs - prevEvent.observedAt), source: "local_observed" };
+  };
+
+  // --- Update `rounds` (for round-level review mode inference) ---
+  const activeRound =
+    trace.rounds.length > 0 && trace.rounds[trace.rounds.length - 1].inProgress
+      ? trace.rounds[trace.rounds.length - 1]
+      : null;
+
+  if (step === "pending") {
+    if (!activeRound) {
+      const useApiStart = !prevSnap && apiUpdatedMs !== null && apiUpdatedMs <= nowMs;
+      const startedAt = useApiStart ? apiUpdatedMs! : nowMs;
+      trace.rounds.push({
+        roundNumber: trace.rounds.length + 1,
+        startedAt,
+        endedAt: null,
+        durationMs: null,
+        fromStep: "pending",
+        toStep: null,
+        inProgress: true,
+        sawDocUpload: true,
+        rejectionReasons: [],
+        errorIds: errors,
+        startedFromApiTimestamp: useApiStart,
+      });
+    } else {
+      activeRound.errorIds = errors;
+    }
+  } else if (activeRound) {
+    const elapsed = computeElapsedFromPrev();
+    activeRound.endedAt = apiUpdatedMs && apiUpdatedMs >= activeRound.startedAt ? apiUpdatedMs : nowMs;
+    activeRound.durationMs =
+      elapsed.source === "api_updated" && elapsed.ms !== null
+        ? elapsed.ms
+        : Math.max(0, nowMs - activeRound.startedAt);
+    activeRound.toStep = step;
+    activeRound.inProgress = false;
+    activeRound.rejectionReasons = reasons;
+    activeRound.errorIds = errors;
+  } else if (prevSnap && shouldRecordChange) {
+    const sawDocBefore = trace.snapshots.some(
+      (s) => s.step === "docUpload" || s.step === "pending"
+    );
+    const elapsed = computeElapsedFromPrev();
+
+    if (step === "success") {
+      trace.rounds.push({
+        roundNumber: trace.rounds.length + 1,
+        startedAt: prevEvent?.apiUpdatedMs ?? prevSnap.observedAt,
+        endedAt: apiUpdatedMs ?? nowMs,
+        durationMs: elapsed.ms ?? Math.max(0, nowMs - prevSnap.observedAt),
+        fromStep: prevSnap.step,
+        toStep: "success",
+        inProgress: false,
+        sawDocUpload: sawDocBefore || prevSnap.step === "docUpload",
+        rejectionReasons: [],
+        errorIds: [],
+      });
+    } else if (step === "error") {
+      trace.rounds.push({
+        roundNumber: trace.rounds.length + 1,
+        startedAt: prevEvent?.apiUpdatedMs ?? prevSnap.observedAt,
+        endedAt: apiUpdatedMs ?? nowMs,
+        durationMs: elapsed.ms ?? Math.max(0, nowMs - prevSnap.observedAt),
+        fromStep: prevSnap.step,
+        toStep: "error",
+        inProgress: false,
+        sawDocUpload: sawDocBefore || prevSnap.step === "docUpload",
+        rejectionReasons: reasons,
+        errorIds: errors,
+      });
+    } else if (
+      step === "docUpload" &&
+      prevSnap.step === "docUpload" &&
+      (updatedChanged || rejCountIncreased || (reasonsChanged && reasons.length > 0))
+    ) {
+      // Fast OCR auto-reject occurred between two poll cycles!
+      trace.rounds.push({
+        roundNumber: trace.rounds.length + 1,
+        startedAt: prevEvent?.apiUpdatedMs ?? prevSnap.observedAt,
+        endedAt: apiUpdatedMs ?? nowMs,
+        durationMs: elapsed.ms ?? Math.max(0, nowMs - prevSnap.observedAt),
+        fromStep: "docUpload",
+        toStep: "docUpload",
+        inProgress: false,
+        sawDocUpload: true,
+        rejectionReasons: reasons,
+        errorIds: errors,
+      });
+    }
+  }
+
+  // --- Append to `auditHistory` when a state change / new observation occurred ---
+  if (shouldRecordChange) {
+    // Mark any prior pending audit event as no longer inProgress once we leave pending
+    if (prevEvent?.inProgress && step !== "pending") {
+      prevEvent.inProgress = false;
+    }
+
+    const priorSubmissions = trace.auditHistory.filter(
+      (e) =>
+        e.eventType === "submitted" ||
+        e.eventType === "fast_rejected" ||
+        (e.eventType === "initial_observed" && e.currentStep === "pending")
+    ).length;
+    const priorRejections = trace.auditHistory.filter(
+      (e) => e.eventType === "rejected" || e.eventType === "fast_rejected"
+    ).length;
+
+    let eventType: AuditEventType = "step_changed";
+    let eventLabel = "";
+    let roundNumber = Math.max(1, trace.rounds.length || 1);
+    let reviewDurationMs: number | null = null;
+    let durationSource: "api_updated" | "local_observed" | null = null;
+    let inProgress = false;
+
+    const elapsed = computeElapsedFromPrev();
+
+    if (isFirstObservation) {
+      if (step === "pending") {
+        eventType = "submitted";
+        const num = Math.max(1, (rejCount ?? 0) + 1);
+        roundNumber = num;
+        eventLabel = num === 1 ? "第 1 次提交审核（排队中）" : `第 ${num - 1} 次补件提交（排队中）`;
+        inProgress = true;
+      } else if (step === "error" && hasLimitLockError(errors)) {
+        eventType = "limit_locked";
+        roundNumber = Math.max(1, rejCount ?? 1);
+        eventLabel = "达到审核/验证上限锁死";
+      } else if (step === "error") {
+        eventType = "failed";
+        eventLabel = "首次查询已处于失败终态";
+      } else if (step === "success") {
+        eventType = "approved";
+        eventLabel = "首次查询已验证通过";
+      } else {
+        eventType = "initial_observed";
+        eventLabel =
+          step === "docUpload" && (reasons.length > 0 || (rejCount ?? 0) > 0)
+            ? `首次追踪：已处于补件状态（已拒 ${Math.max(1, rejCount ?? 1)} 次）`
+            : `首次建立追踪（${getStepInfo(step).shortLabel}）`;
+      }
+    } else if (step === "pending") {
+      eventType = "submitted";
+      const subIdx = Math.max(priorSubmissions + 1, (rejCount ?? 0) + 1);
+      roundNumber = subIdx;
+      eventLabel =
+        subIdx === 1 ? "第 1 次提交审核" : `第 ${subIdx - 1} 次补件提交审核`;
+      inProgress = true;
+    } else if (step === "docUpload" && prevStep === "pending") {
+      eventType = "rejected";
+      const rejIdx = Math.max(priorRejections + 1, rejCount ?? 1);
+      roundNumber = rejIdx;
+      eventLabel =
+        rejIdx === 1 ? "第 1 次被拒，要求补件" : `第 ${rejIdx - 1} 次补件被拒，要求重新上传`;
+      reviewDurationMs = elapsed.ms;
+      durationSource = elapsed.source;
+    } else if (
+      step === "docUpload" &&
+      prevStep === "docUpload" &&
+      (updatedChanged || rejCountIncreased || reasonsChanged)
+    ) {
+      eventType = "fast_rejected";
+      const rejIdx = Math.max(priorRejections + 1, rejCount ?? priorRejections + 1);
+      roundNumber = rejIdx;
+      eventLabel =
+        rejIdx === 1
+          ? "第 1 次疑似极速机审秒拒（间隔内打回）"
+          : `第 ${rejIdx - 1} 次补件疑似极速机审秒拒`;
+      reviewDurationMs = elapsed.ms;
+      durationSource = elapsed.source;
+    } else if (step === "success") {
+      eventType = "approved";
+      roundNumber = Math.max(1, priorSubmissions || trace.rounds.length || 1);
+      eventLabel =
+        priorSubmissions > 1 ? `第 ${priorSubmissions - 1} 次补件审核通过` : "验证已通过";
+      reviewDurationMs = elapsed.ms;
+      durationSource = elapsed.source;
+    } else if (step === "error" && hasLimitLockError(errors)) {
+      eventType = "limit_locked";
+      roundNumber = Math.max(1, priorRejections + 1, rejCount ?? 1);
+      eventLabel = "达到上限锁死（无法继续补件）";
+      reviewDurationMs = elapsed.ms;
+      durationSource = elapsed.source;
+    } else if (step === "error") {
+      eventType = "failed";
+      roundNumber = Math.max(1, trace.rounds.length || 1);
+      eventLabel = "验证异常失败";
+      reviewDurationMs = elapsed.ms;
+      durationSource = elapsed.source;
+    } else {
+      eventType = "step_changed";
+      eventLabel = `状态流转：${getStepInfo(prevStep).shortLabel} → ${getStepInfo(step).shortLabel}`;
+      reviewDurationMs = elapsed.ms;
+      durationSource = elapsed.source;
+    }
+
+    const sawDocUpload =
+      step === "docUpload" ||
+      step === "pending" ||
+      prevStep === "docUpload" ||
+      prevStep === "pending" ||
+      trace.snapshots.some((s) => s.step === "docUpload" || s.step === "pending");
+
+    const newEvent: AuditHistoryEvent = {
+      id: `${nowMs}-${trace.auditHistory.length + 1}`,
+      roundNumber,
+      eventType,
+      eventLabel,
+      observedAt: nowMs,
+      apiCreatedMs,
+      apiUpdatedMs,
+      prevStep,
+      currentStep: step,
+      docUploadRejectionCount: rejCount,
+      rejectionReasons: reasons,
+      errorIds: errors,
+      reviewDurationMs,
+      durationSource,
+      inProgress,
+      sawDocUpload,
+      rawPayload: data,
+    };
+
+    trace.auditHistory.push(newEvent);
+    if (trace.auditHistory.length > MAX_AUDIT_EVENTS_PER_TRACE) {
+      trace.auditHistory = trace.auditHistory.slice(-MAX_AUDIT_EVENTS_PER_TRACE);
+    }
+  }
+
+  trace.summary = computeAuditSummary(
+    trace.auditHistory,
+    step,
+    rejCount,
+    reasons,
+    errors
+  );
+
+  return trace;
 }
 
 function loadAllTraces(): Record<string, VerificationTraceState> {
@@ -171,7 +667,7 @@ export function loadVerificationTrace(verificationId: string): VerificationTrace
 
 /**
  * Records a real API observation into localStorage and updates round-by-round
- * review records whenever state transitions or rejection counts advance.
+ * auditHistory, rounds, and KPI summary statistics.
  */
 export function recordVerificationObservation(
   verificationId: string,
@@ -184,150 +680,10 @@ export function recordVerificationObservation(
 
   const key = verificationId.toLowerCase();
   const map = loadAllTraces();
-  const existing = map[key];
+  const existing = map[key] ?? null;
 
-  const step = data.currentStep;
-  const rejCount =
-    typeof data.docUploadRejectionCount === "number" ? data.docUploadRejectionCount : null;
-  const reasons = normalizeReasons(data);
-  const errors = normalizeErrors(data);
-  const apiUpdatedMs = parseApiTimestampMs(data.updated);
-
-  const snapshot: VerificationSnapshot = {
-    observedAt: nowMs,
-    step,
-    docUploadRejectionCount: rejCount,
-    rejectionReasons: reasons,
-    errorIds: errors,
-  };
-
-  const trace: VerificationTraceState = existing
-    ? {
-        ...existing,
-        lastObservedAt: nowMs,
-        snapshots: [...existing.snapshots],
-        rounds: existing.rounds.map((r) => ({ ...r })),
-      }
-    : {
-        verificationId,
-        firstObservedAt: nowMs,
-        lastObservedAt: nowMs,
-        snapshots: [],
-        rounds: [],
-      };
-
-  const prevSnap = trace.snapshots.length > 0 ? trace.snapshots[trace.snapshots.length - 1] : null;
-  const prevStep = prevSnap?.step ?? null;
-  const prevRejCount = prevSnap?.docUploadRejectionCount ?? 0;
-  const curRejCount = rejCount ?? 0;
-
-  const reasonsChanged =
-    prevSnap !== null &&
-    JSON.stringify(prevSnap.rejectionReasons) !== JSON.stringify(reasons);
-  const stateChanged =
-    !prevSnap ||
-    prevStep !== step ||
-    curRejCount !== prevRejCount ||
-    reasonsChanged ||
-    JSON.stringify(prevSnap.errorIds) !== JSON.stringify(errors);
-
-  if (stateChanged) {
-    trace.snapshots.push(snapshot);
-    if (trace.snapshots.length > MAX_SNAPSHOTS_PER_TRACE) {
-      trace.snapshots = trace.snapshots.slice(-MAX_SNAPSHOTS_PER_TRACE);
-    }
-  }
-
-  const activeRound =
-    trace.rounds.length > 0 && trace.rounds[trace.rounds.length - 1].inProgress
-      ? trace.rounds[trace.rounds.length - 1]
-      : null;
-
-  // Transition logic for round-by-round records:
-  if (step === "pending") {
-    if (!activeRound) {
-      // Starting a new review round in pending
-      const useApiStart = !prevSnap && apiUpdatedMs !== null && apiUpdatedMs <= nowMs;
-      const startedAt = useApiStart ? apiUpdatedMs! : nowMs;
-      trace.rounds.push({
-        roundNumber: trace.rounds.length + 1,
-        startedAt,
-        endedAt: null,
-        durationMs: null,
-        fromStep: "pending",
-        toStep: null,
-        inProgress: true,
-        sawDocUpload: true,
-        rejectionReasons: [],
-        errorIds: errors,
-        startedFromApiTimestamp: useApiStart,
-      });
-    } else {
-      // Still pending; update live errorIds if any
-      activeRound.errorIds = errors;
-    }
-  } else if (activeRound) {
-    // Active pending round just reached an outcome (success / docUpload rejection / error / sso)
-    activeRound.endedAt = nowMs;
-    activeRound.durationMs = Math.max(0, nowMs - activeRound.startedAt);
-    activeRound.toStep = step;
-    activeRound.inProgress = false;
-    activeRound.rejectionReasons = reasons;
-    activeRound.errorIds = errors;
-  } else if (prevSnap && stateChanged) {
-    // Direct state transitions observed between two live checks (without catching intermediate `pending`)
-    const sawDocBefore = trace.snapshots.some(
-      (s) => s.step === "docUpload" || s.step === "pending"
-    );
-
-    if (step === "success") {
-      trace.rounds.push({
-        roundNumber: trace.rounds.length + 1,
-        startedAt: prevSnap.observedAt,
-        endedAt: nowMs,
-        durationMs: Math.max(0, nowMs - prevSnap.observedAt),
-        fromStep: prevSnap.step,
-        toStep: "success",
-        inProgress: false,
-        sawDocUpload: sawDocBefore || prevSnap.step === "docUpload",
-        rejectionReasons: [],
-        errorIds: [],
-      });
-    } else if (step === "error") {
-      trace.rounds.push({
-        roundNumber: trace.rounds.length + 1,
-        startedAt: prevSnap.observedAt,
-        endedAt: nowMs,
-        durationMs: Math.max(0, nowMs - prevSnap.observedAt),
-        fromStep: prevSnap.step,
-        toStep: "error",
-        inProgress: false,
-        sawDocUpload: sawDocBefore || prevSnap.step === "docUpload",
-        rejectionReasons: reasons,
-        errorIds: errors,
-      });
-    } else if (
-      step === "docUpload" &&
-      prevSnap.step === "docUpload" &&
-      (curRejCount > prevRejCount || (reasonsChanged && reasons.length > 0))
-    ) {
-      // User uploaded a document and got rejected before the next poll saw `pending`
-      trace.rounds.push({
-        roundNumber: trace.rounds.length + 1,
-        startedAt: prevSnap.observedAt,
-        endedAt: nowMs,
-        durationMs: Math.max(0, nowMs - prevSnap.observedAt),
-        fromStep: "docUpload",
-        toStep: "docUpload",
-        inProgress: false,
-        sawDocUpload: true,
-        rejectionReasons: reasons,
-        errorIds: errors,
-      });
-    }
-  }
-
-  map[key] = trace;
+  const nextTrace = computeNextTraceState(existing, verificationId, data, nowMs);
+  map[key] = nextTrace;
   saveAllTraces(map);
-  return trace;
+  return nextTrace;
 }

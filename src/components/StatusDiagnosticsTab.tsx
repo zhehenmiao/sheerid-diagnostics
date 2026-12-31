@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
+  BellRing,
   Check,
   ChevronDown,
   ChevronUp,
@@ -51,7 +52,7 @@ interface BatchResultEntry {
   trace: VerificationTraceState | null;
 }
 
-const POLL_INTERVAL_SEC = 30;
+const DEFAULT_POLL_INTERVAL_SEC = 5;
 
 export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsTabProps) {
   const [mode, setMode] = useState<"single" | "batch">("single");
@@ -65,8 +66,14 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
   const [singleTrace, setSingleTrace] = useState<VerificationTraceState | null>(null);
   const [singleFirstTrackedAt, setSingleFirstTrackedAt] = useState<number>(() => Date.now());
   const [singleSourceUrl, setSingleSourceUrl] = useState<string | null>(null);
-  const [autoPoll, setAutoPoll] = useState(false);
-  const [countdown, setCountdown] = useState(POLL_INTERVAL_SEC);
+  const [pollIntervalSec, setPollIntervalSec] = useState<number>(DEFAULT_POLL_INTERVAL_SEC);
+  const [preferredPollSec, setPreferredPollSec] = useState<number>(DEFAULT_POLL_INTERVAL_SEC);
+  const [countdown, setCountdown] = useState<number>(DEFAULT_POLL_INTERVAL_SEC);
+  const [terminalToast, setTerminalToast] = useState<{
+    tone: "success" | "danger";
+    message: string;
+  } | null>(null);
+  const [flashingTitle, setFlashingTitle] = useState<string | null>(null);
 
   // Batch mode state
   const [batchLoading, setBatchLoading] = useState(false);
@@ -147,10 +154,30 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
 
       const res = await fetchStatusForItem(params.verificationId, params.programId);
       const nextTrace = recordVerificationObservation(params.verificationId, res.data);
+      const step = res.data?.currentStep ?? null;
+      const isTerminal = step === "success" || step === "error";
+
       setSingleResult(res);
       setSingleTrace(nextTrace);
       setSingleLoading(false);
-      setCountdown(POLL_INTERVAL_SEC);
+
+      if (isTerminal) {
+        setPollIntervalSec(0);
+        if (params.silent) {
+          const isSuccess = step === "success";
+          const toastMsg = isSuccess
+            ? "验证已通过（success）！已自动停止轮询并保留全部追踪记录。"
+            : "验证进入失败终态（error）！已自动停止轮询并锁定全部历史快照。";
+          setTerminalToast({ tone: isSuccess ? "success" : "danger", message: toastMsg });
+          setFlashingTitle(isSuccess ? "【✅ 已通过】SheerID 诊断平台" : "【⚠️ 终态失败】SheerID 诊断平台");
+        }
+      } else if (!params.silent) {
+        const nextInterval = res.ok ? preferredPollSec : 0;
+        setPollIntervalSec(nextInterval);
+        setCountdown(nextInterval || DEFAULT_POLL_INTERVAL_SEC);
+      } else {
+        setCountdown(pollIntervalSec || DEFAULT_POLL_INTERVAL_SEC);
+      }
 
       const nextHistory = upsertHistoryRecord({
         verificationId: params.verificationId,
@@ -162,7 +189,7 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
       });
       setHistory(nextHistory);
     },
-    [fetchStatusForItem]
+    [fetchStatusForItem, pollIntervalSec, preferredPollSec]
   );
 
   const handleSingleSubmit = async (e?: React.FormEvent) => {
@@ -184,9 +211,9 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
     });
   };
 
-  // Auto-polling effect for single mode
+  // High-frequency auto-polling effect for single mode
   useEffect(() => {
-    if (!autoPoll || mode !== "single" || !activeSingleQueryRef.current) return;
+    if (pollIntervalSec <= 0 || mode !== "single" || !activeSingleQueryRef.current) return;
 
     const timer = setInterval(() => {
       setCountdown((prev) => {
@@ -195,14 +222,41 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
           if (target) {
             void runSingleQuery({ ...target, silent: true });
           }
-          return POLL_INTERVAL_SEC;
+          return pollIntervalSec;
         }
         return prev - 1;
       });
     }, 1000);
 
     return () => clearInterval(timer);
-  }, [autoPoll, mode, runSingleQuery]);
+  }, [pollIntervalSec, mode, runSingleQuery]);
+
+  // Browser tab title flashing when polling hits terminal state (stops automatically on focus/click)
+  useEffect(() => {
+    if (!flashingTitle) return;
+    const originalTitle = document.title;
+    let toggled = false;
+
+    const flashTimer = setInterval(() => {
+      toggled = !toggled;
+      document.title = toggled ? flashingTitle : originalTitle;
+    }, 900);
+
+    const stopFlashing = () => {
+      setFlashingTitle(null);
+      document.title = originalTitle;
+    };
+
+    window.addEventListener("focus", stopFlashing);
+    window.addEventListener("pointerdown", stopFlashing, { once: true });
+
+    return () => {
+      clearInterval(flashTimer);
+      window.removeEventListener("focus", stopFlashing);
+      window.removeEventListener("pointerdown", stopFlashing);
+      document.title = originalTitle;
+    };
+  }, [flashingTitle]);
 
   const handleBatchSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -317,7 +371,7 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
                 type="button"
                 onClick={() => {
                   setMode("batch");
-                  setAutoPoll(false);
+                  setPollIntervalSec(0);
                 }}
                 className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition ${
                   mode === "batch"
@@ -476,6 +530,32 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
           </div>
         )}
 
+        {mode === "single" && terminalToast && (
+          <div
+            className={`flex items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs font-medium shadow-sm ${
+              terminalToast.tone === "success"
+                ? "border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-500/35 dark:bg-emerald-500/15 dark:text-emerald-200"
+                : "border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-500/35 dark:bg-rose-500/15 dark:text-rose-200"
+            }`}
+          >
+            <div className="flex items-center gap-2">
+              <BellRing className="h-4 w-4 shrink-0" />
+              <span>{terminalToast.message}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setTerminalToast(null);
+                setFlashingTitle(null);
+              }}
+              className="rounded p-1 opacity-70 hover:opacity-100"
+              title="关闭通知"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
         {mode === "single" && singleResult && (
           <DiagnosticCard
             result={singleResult}
@@ -483,16 +563,17 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
             trace={singleTrace}
             sourceUrl={singleSourceUrl}
             isRefreshing={singleLoading}
-            autoPollEnabled={autoPoll}
+            pollIntervalSec={pollIntervalSec}
             pollCountdownSec={countdown}
             onRefresh={() => {
               if (activeSingleQueryRef.current) {
                 void runSingleQuery(activeSingleQueryRef.current);
               }
             }}
-            onToggleAutoPoll={() => {
-              setAutoPoll((prev) => !prev);
-              setCountdown(POLL_INTERVAL_SEC);
+            onChangePollInterval={(nextSec) => {
+              setPollIntervalSec(nextSec);
+              setPreferredPollSec(nextSec);
+              if (nextSec > 0) setCountdown(nextSec);
             }}
             onJumpToProgramOrgs={onJumpToProgramOrgs}
           />

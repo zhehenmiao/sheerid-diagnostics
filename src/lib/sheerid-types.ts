@@ -3,6 +3,7 @@ export interface VerificationRawResponse {
   currentStep?: string | null;
   errorIds?: string[];
   rejectionReasons?: Array<string | { code?: string; reason?: string; message?: string }>;
+  docUploadRejectionReasons?: Array<string | { code?: string; reason?: string; message?: string }>;
   segment?: string | null;
   subSegment?: string | null;
   locale?: string | null;
@@ -12,6 +13,7 @@ export interface VerificationRawResponse {
   estimatedReviewTime?: string | number | null;
   maxReviewTime?: string | number | null;
   docUploadRejectionCount?: number | null;
+  rejectionCount?: number | null;
   docUploadRedirectCount?: number | null;
   rewardCode?: string | null;
   redirectUrl?: string | null;
@@ -122,6 +124,51 @@ export interface VerificationSnapshot {
   docUploadRejectionCount: number | null;
   rejectionReasons: string[];
   errorIds: string[];
+  apiUpdatedMs?: number | null;
+}
+
+export type AuditEventType =
+  | "initial_observed"
+  | "submitted"
+  | "rejected"
+  | "fast_rejected"
+  | "approved"
+  | "limit_locked"
+  | "failed"
+  | "step_changed";
+
+export interface AuditHistoryEvent {
+  id: string;
+  roundNumber: number;
+  eventType: AuditEventType;
+  eventLabel: string;
+  observedAt: number;
+  apiCreatedMs: number | null;
+  apiUpdatedMs: number | null;
+  prevStep: string | null;
+  currentStep: string;
+  docUploadRejectionCount: number | null;
+  rejectionReasons: string[];
+  errorIds: string[];
+  reviewDurationMs: number | null;
+  durationSource: "api_updated" | "local_observed" | null;
+  inProgress?: boolean;
+  sawDocUpload: boolean;
+  rawPayload: VerificationRawResponse;
+}
+
+export type MetricSourceTag = "接口原生" | "本地追踪" | "接口+本地";
+
+export interface AuditSummaryStats {
+  totalSubmissions: number;
+  submissionsSource: MetricSourceTag;
+  resubmissions: number;
+  totalRejections: number;
+  rejectionsSource: MetricSourceTag;
+  apiRejectionCount: number | null;
+  localRejectionCount: number;
+  isPostHoc: boolean;
+  hasMissingPriorHistory: boolean;
 }
 
 export interface VerificationRoundRecord {
@@ -145,6 +192,8 @@ export interface VerificationTraceState {
   lastObservedAt: number;
   snapshots: VerificationSnapshot[];
   rounds: VerificationRoundRecord[];
+  auditHistory: AuditHistoryEvent[];
+  summary: AuditSummaryStats;
 }
 
 export type ReviewInferenceType =

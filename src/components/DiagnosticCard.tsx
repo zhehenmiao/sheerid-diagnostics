@@ -3,6 +3,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
+  ArrowDownUp,
   ArrowRight,
   Check,
   CheckCircle2,
@@ -11,8 +12,10 @@ import {
   Clock,
   Code2,
   Copy,
+  Download,
   ExternalLink,
   Globe,
+  Info,
   ListChecks,
   RefreshCw,
   School,
@@ -33,12 +36,26 @@ import {
   resolveDiagnosticCode,
   TIMELINE_MILESTONES,
 } from "@/lib/sheerid-dictionaries";
+import {
+  extractNativeErrorIds,
+  extractNativeRejectionCount,
+  extractNativeRejectionReasons,
+} from "@/lib/storage";
 import { CountryFlag } from "./CountryFlag";
 import { ReviewModeBadge } from "./ReviewModeBadge";
 import type {
+  AuditHistoryEvent,
   StatusProxyResponse,
+  VerificationRoundRecord,
   VerificationTraceState,
 } from "@/lib/sheerid-types";
+
+export const POLL_INTERVAL_OPTIONS = [
+  { value: 5, label: "5秒（抓秒拒推荐）" },
+  { value: 10, label: "10秒" },
+  { value: 30, label: "30秒" },
+  { value: 0, label: "关闭" },
+] as const;
 
 interface DiagnosticCardProps {
   result: StatusProxyResponse;
@@ -46,10 +63,10 @@ interface DiagnosticCardProps {
   trace?: VerificationTraceState | null;
   sourceUrl?: string | null;
   isRefreshing?: boolean;
-  autoPollEnabled?: boolean;
+  pollIntervalSec?: number;
   pollCountdownSec?: number;
   onRefresh?: () => void;
-  onToggleAutoPoll?: () => void;
+  onChangePollInterval?: (sec: number) => void;
   onJumpToProgramOrgs?: (payload: { programId?: string | null; orgSearchUrl?: string | null }) => void;
   compact?: boolean;
 }
@@ -105,15 +122,17 @@ export function DiagnosticCard({
   trace,
   sourceUrl,
   isRefreshing = false,
-  autoPollEnabled = false,
+  pollIntervalSec = 0,
   pollCountdownSec,
   onRefresh,
-  onToggleAutoPoll,
+  onChangePollInterval,
   onJumpToProgramOrgs,
   compact = false,
 }: DiagnosticCardProps) {
   const [showJson, setShowJson] = useState(false);
   const [copiedJson, setCopiedJson] = useState(false);
+  const [reverseTimeline, setReverseTimeline] = useState(false);
+  const [expandedSnapshotIds, setExpandedSnapshotIds] = useState<Record<string, boolean>>({});
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
@@ -136,6 +155,9 @@ export function DiagnosticCard({
 
   const rounds = trace?.rounds ?? [];
   const snapshots = trace?.snapshots ?? [];
+  const auditHistory = trace?.auditHistory ?? [];
+  const summary = trace?.summary ?? null;
+  const isTerminalStep = currentStep === "success" || currentStep === "error";
 
   const overallInference = useMemo(() => {
     if (!data) return null;
@@ -147,36 +169,19 @@ export function DiagnosticCard({
     });
   }, [data, nowMs, snapshots, rounds, firstTrackedAt]);
 
-  // Normalize rejectionReasons and errorIds
+  // Normalize rejectionReasons (including docUploadRejectionReasons) and errorIds
   const diagnosticItems = useMemo(() => {
+    if (!data) return [];
     const codes: Array<{ source: "rejectionReasons" | "errorIds"; code: string; rawDetail?: string }> = [];
 
-    if (Array.isArray(data?.rejectionReasons)) {
-      for (const item of data.rejectionReasons) {
-        if (typeof item === "string" && item.trim()) {
-          codes.push({ source: "rejectionReasons", code: item.trim() });
-        } else if (item && typeof item === "object") {
-          const code = item.code || item.reason || item.message;
-          if (code) {
-            codes.push({
-              source: "rejectionReasons",
-              code: String(code),
-              rawDetail: item.message && item.message !== code ? String(item.message) : undefined,
-            });
-          }
-        }
-      }
+    for (const reasonCode of extractNativeRejectionReasons(data)) {
+      codes.push({ source: "rejectionReasons", code: reasonCode });
     }
 
-    if (Array.isArray(data?.errorIds)) {
-      for (const err of data.errorIds) {
-        if (typeof err === "string" && err.trim()) {
-          codes.push({ source: "errorIds", code: err.trim() });
-        }
-      }
+    for (const err of extractNativeErrorIds(data)) {
+      codes.push({ source: "errorIds", code: err });
     }
 
-    // Deduplicate by code
     const seen = new Set<string>();
     return codes
       .filter((entry) => {
@@ -238,12 +243,60 @@ export function DiagnosticCard({
     }
   };
 
+  const handleExportAuditLog = () => {
+    const exportPayload = {
+      exportedAt: new Date().toISOString(),
+      verificationId: result.verificationId,
+      programId: result.programId,
+      firstTrackedAt: new Date(firstTrackedAt).toISOString(),
+      summary: summary ?? null,
+      overallInference,
+      latestResponse: {
+        httpStatus: result.httpStatus,
+        fetchedAt: result.fetchedAt,
+        upstreamUrl: result.upstreamUrl,
+        data: result.data,
+        theme: result.theme
+          ? {
+              programId: result.theme.programId,
+              programName: result.theme.programName,
+              brandName: result.theme.brandName,
+              countries: result.theme.countries,
+              orgSearchUrl: result.theme.orgSearchUrl,
+            }
+          : null,
+      },
+      auditHistory,
+      rounds,
+    };
+
+    const blob = new Blob([JSON.stringify(exportPayload, null, 2)], {
+      type: "application/json;charset=utf-8;",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `sheerid-audit-${result.verificationId}-${Date.now()}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
   const activeOrder = stepInfo.order;
   const isErrorState = currentStep === "error" || !result.ok;
 
+  const nativeRejectionCount = data ? extractNativeRejectionCount(data) : null;
   const extraCounts = [
-    data?.docUploadRejectionCount !== undefined && data?.docUploadRejectionCount !== null
-      ? { label: "材料被拒次数", key: "docUploadRejectionCount", value: String(data.docUploadRejectionCount) }
+    nativeRejectionCount !== null
+      ? {
+          label: "接口原生被拒次数",
+          key:
+            data?.docUploadRejectionCount !== undefined && data?.docUploadRejectionCount !== null
+              ? "docUploadRejectionCount"
+              : "rejectionCount",
+          value: String(nativeRejectionCount),
+        }
       : null,
     data?.docUploadRedirectCount !== undefined && data?.docUploadRedirectCount !== null
       ? { label: "补交跳转次数", key: "docUploadRedirectCount", value: String(data.docUploadRedirectCount) }
@@ -252,6 +305,36 @@ export function DiagnosticCard({
       ? { label: "优惠码", key: "rewardCode", value: data.rewardCode }
       : null,
   ].filter(Boolean) as Array<{ label: string; key: string; value: string }>;
+
+  const displayedAuditEvents = useMemo(
+    () => (reverseTimeline ? [...auditHistory].reverse() : auditHistory),
+    [auditHistory, reverseTimeline]
+  );
+
+  const inferForAuditEvent = (event: AuditHistoryEvent) => {
+    const syntheticRound: VerificationRoundRecord | null =
+      event.eventType === "initial_observed" && !event.inProgress
+        ? null
+        : {
+            roundNumber: event.roundNumber,
+            startedAt: event.apiUpdatedMs ?? event.observedAt,
+            endedAt: event.inProgress ? null : event.apiUpdatedMs ?? event.observedAt,
+            durationMs: event.reviewDurationMs,
+            fromStep: event.prevStep ?? event.currentStep,
+            toStep: event.inProgress ? null : event.currentStep,
+            inProgress: Boolean(event.inProgress),
+            sawDocUpload: event.sawDocUpload,
+            rejectionReasons: event.rejectionReasons,
+            errorIds: event.errorIds,
+          };
+
+    return inferReviewMode(syntheticRound, event.rawPayload, {
+      nowMs,
+      snapshots,
+      rounds,
+      firstTrackedAt,
+    });
+  };
 
   return (
     <div className="overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-sm dark:border-zinc-800 dark:bg-zinc-900/90">
@@ -295,23 +378,38 @@ export function DiagnosticCard({
         <div className="flex flex-wrap items-center gap-2">
           <CopyBadgeButton value={result.verificationId} />
 
-          {onToggleAutoPoll && !compact && (
-            <button
-              type="button"
-              onClick={onToggleAutoPoll}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
-                autoPollEnabled
-                  ? "border-indigo-500/40 bg-indigo-50 text-indigo-700 dark:border-indigo-400/40 dark:bg-indigo-500/15 dark:text-indigo-300"
-                  : "border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700"
-              }`}
-            >
-              <Timer className="h-3.5 w-3.5" />
-              <span>
-                {autoPollEnabled
-                  ? `自动轮询中 (${pollCountdownSec ?? 30}s)`
-                  : "开启 30s 自动轮询"}
-              </span>
-            </button>
+          {onChangePollInterval && !compact && (
+            <div className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-800">
+              <Timer
+                className={`h-3.5 w-3.5 shrink-0 ${
+                  pollIntervalSec > 0
+                    ? "text-indigo-600 dark:text-indigo-400"
+                    : "text-zinc-400"
+                }`}
+              />
+              <select
+                aria-label="自动轮询频率"
+                value={pollIntervalSec}
+                onChange={(e) => onChangePollInterval(Number(e.target.value))}
+                className="bg-transparent text-xs font-medium text-zinc-700 focus:outline-none dark:text-zinc-200"
+              >
+                {POLL_INTERVAL_OPTIONS.map((opt) => (
+                  <option
+                    key={opt.value}
+                    value={opt.value}
+                    className="bg-white text-zinc-900 dark:bg-zinc-900 dark:text-zinc-100"
+                  >
+                    {opt.value === 0 ? "轮询：关闭" : `轮询：${opt.label}`}
+                  </option>
+                ))}
+              </select>
+              {pollIntervalSec > 0 && !isTerminalStep && (
+                <span className="inline-flex items-center gap-1 rounded bg-indigo-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-indigo-700 tabular-nums dark:bg-indigo-500/20 dark:text-indigo-300">
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-indigo-500" />
+                  {pollCountdownSec ?? pollIntervalSec}s
+                </span>
+              )}
+            </div>
           )}
 
           {onRefresh && (
@@ -658,111 +756,263 @@ export function DiagnosticCard({
           </div>
         </div>
 
-        {/* Round-by-Round Review Timeline */}
+        {/* Submission & Audit Round Tracking Board */}
         {data && (
-          <div className="space-y-2.5 rounded-lg border border-zinc-200/90 bg-zinc-50/50 p-4 dark:border-zinc-800 dark:bg-zinc-950/35">
+          <div className="space-y-3.5 rounded-lg border border-zinc-200/90 bg-zinc-50/50 p-4 dark:border-zinc-800 dark:bg-zinc-950/35">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-700 dark:text-zinc-200">
                 <ListChecks className="h-3.5 w-3.5 text-indigo-500" />
-                <span>逐轮审核记录</span>
+                <span>提交与审核轮次记录</span>
                 <span className="rounded-full bg-zinc-200/80 px-1.5 py-0.5 font-mono text-[10px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">
-                  {rounds.length} 轮
+                  {auditHistory.length} 条快照
                 </span>
               </div>
-              <span className="text-[11px] text-zinc-400 dark:text-zinc-500">
-                每轮独立基于实时状态流转与耗时进行机审/人工研判
-              </span>
+
+              <div className="flex items-center gap-2">
+                {auditHistory.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => setReverseTimeline((v) => !v)}
+                    className="inline-flex items-center gap-1 rounded-md border border-zinc-200 bg-white px-2 py-1 text-[11px] font-medium text-zinc-600 transition hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                  >
+                    <ArrowDownUp className="h-3 w-3" />
+                    <span>{reverseTimeline ? "倒序（最新在前）" : "正序（第1轮起）"}</span>
+                  </button>
+                )}
+              </div>
             </div>
 
-            {rounds.length === 0 ? (
-              <div className="rounded-md border border-dashed border-zinc-200 bg-white/70 px-3.5 py-3 text-xs text-zinc-500 dark:border-zinc-800 dark:bg-zinc-900/50 dark:text-zinc-400">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span>
-                    暂无本地逐轮过程快照（首次粘贴事后链接或尚未进入审核排队）。
-                  </span>
-                  {overallInference && (
-                    <ReviewModeBadge inference={overallInference} variant="pill" />
-                  )}
+            {/* Top 4 Compact KPI Badges */}
+            {summary && (
+              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                <div className="rounded-lg border border-zinc-200/90 bg-white px-3 py-2.5 dark:border-zinc-800 dark:bg-zinc-900/80">
+                  <div className="flex items-center justify-between text-[11px] text-zinc-500 dark:text-zinc-400">
+                    <span>累计提交次数</span>
+                    <span className="rounded bg-zinc-100 px-1 py-0.2 text-[9px] text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400">
+                      {summary.submissionsSource}
+                    </span>
+                  </div>
+                  <div className="mt-1 font-mono text-base font-bold text-zinc-900 tabular-nums dark:text-zinc-100">
+                    {summary.totalSubmissions}{" "}
+                    <span className="font-sans text-xs font-normal text-zinc-400">次</span>
+                  </div>
                 </div>
-                <p className="mt-1 text-[11px] text-zinc-400 dark:text-zinc-500">
-                  开启上方「30s 自动轮询」或每次提交补件后刷新一次，即可自动记录每一轮的起止耗时与独立研判结果。
-                </p>
+
+                <div className="rounded-lg border border-zinc-200/90 bg-white px-3 py-2.5 dark:border-zinc-800 dark:bg-zinc-900/80">
+                  <div className="text-[11px] text-zinc-500 dark:text-zinc-400">补件次数</div>
+                  <div className="mt-1 font-mono text-base font-bold text-zinc-900 tabular-nums dark:text-zinc-100">
+                    {summary.resubmissions}{" "}
+                    <span className="font-sans text-xs font-normal text-zinc-400">次</span>
+                  </div>
+                </div>
+
+                <div className="rounded-lg border border-zinc-200/90 bg-white px-3 py-2.5 dark:border-zinc-800 dark:bg-zinc-900/80">
+                  <div className="flex items-center justify-between text-[11px] text-zinc-500 dark:text-zinc-400">
+                    <span>累计被拒次数</span>
+                    <span className="rounded bg-zinc-100 px-1 py-0.2 text-[9px] text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400">
+                      {summary.rejectionsSource}
+                    </span>
+                  </div>
+                  <div
+                    className={`mt-1 font-mono text-base font-bold tabular-nums ${
+                      summary.totalRejections > 0
+                        ? "text-rose-600 dark:text-rose-400"
+                        : "text-zinc-900 dark:text-zinc-100"
+                    }`}
+                  >
+                    {summary.totalRejections}{" "}
+                    <span className="font-sans text-xs font-normal text-zinc-400">次</span>
+                  </div>
+                </div>
+
+                <div className="rounded-lg border border-zinc-200/90 bg-white px-3 py-2.5 dark:border-zinc-800 dark:bg-zinc-900/80">
+                  <div className="text-[11px] text-zinc-500 dark:text-zinc-400">当前追踪模式</div>
+                  <div className="mt-1.5 flex items-center gap-1.5 text-xs font-semibold">
+                    {pollIntervalSec > 0 && !isTerminalStep ? (
+                      <>
+                        <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-500" />
+                        <span className="text-emerald-700 dark:text-emerald-400">
+                          实时监控中 ({pollIntervalSec}s)
+                        </span>
+                      </>
+                    ) : summary.isPostHoc ? (
+                      <>
+                        <span className="h-2 w-2 rounded-full bg-zinc-400" />
+                        <span className="text-zinc-600 dark:text-zinc-300">事后查询</span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="h-2 w-2 rounded-full bg-indigo-500" />
+                        <span className="text-indigo-700 dark:text-indigo-300">已建立追踪</span>
+                      </>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Honest Post-hoc Fallback Notice */}
+            {summary?.hasMissingPriorHistory && (
+              <div className="flex items-start gap-2 rounded-lg border border-zinc-200 bg-zinc-100/80 px-3 py-2.5 text-[11px] leading-relaxed text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900/70 dark:text-zinc-400">
+                <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                <span>
+                  SheerID 公开接口不提供历史审计回溯，仅在提交/补件前开启监控才能记录每一轮的详细拒因与耗时。建议下次新开验证链接后立刻粘贴到此处并开启高频轮询。
+                </span>
+              </div>
+            )}
+
+            {/* Round-by-Round Timeline Events */}
+            {displayedAuditEvents.length === 0 ? (
+              <div className="rounded-md border border-dashed border-zinc-200 bg-white/70 px-3.5 py-3 text-xs text-zinc-500 dark:border-zinc-800 dark:bg-zinc-900/50 dark:text-zinc-400">
+                暂无本地过程快照。开启上方「5秒（抓秒拒推荐）」高频轮询后，每次状态或时间戳变化都会自动记账保存。
               </div>
             ) : (
               <div className="space-y-2.5">
-                {rounds.map((round) => {
-                  const roundInference = inferReviewMode(round, data, {
-                    nowMs,
-                    snapshots,
-                    rounds,
-                    firstTrackedAt,
-                  });
-                  const elapsed = round.inProgress
-                    ? Math.max(0, nowMs - round.startedAt)
-                    : round.durationMs;
-                  const fromStepInfo = getStepInfo(round.fromStep);
-                  const toStepInfo = round.toStep ? getStepInfo(round.toStep) : null;
+                {displayedAuditEvents.map((event) => {
+                  const eventInference = inferForAuditEvent(event);
+                  const isExpanded = Boolean(expandedSnapshotIds[event.id]);
+                  const prevStepInfo = event.prevStep ? getStepInfo(event.prevStep) : null;
+                  const curStepInfo = getStepInfo(event.currentStep);
+                  const liveElapsed = event.inProgress
+                    ? Math.max(0, nowMs - (event.apiUpdatedMs ?? event.observedAt))
+                    : event.reviewDurationMs;
+
+                  const eventToneBorder =
+                    event.eventType === "limit_locked" || event.eventType === "failed"
+                      ? "border-rose-200/90 dark:border-rose-500/30"
+                      : event.eventType === "rejected" || event.eventType === "fast_rejected"
+                      ? "border-amber-200/90 dark:border-amber-500/30"
+                      : event.eventType === "approved"
+                      ? "border-emerald-200/90 dark:border-emerald-500/30"
+                      : "border-zinc-200 dark:border-zinc-800";
+
+                  const combinedCodes = [
+                    ...event.rejectionReasons.map((code) => ({ source: "rejectionReasons" as const, code })),
+                    ...event.errorIds.map((code) => ({ source: "errorIds" as const, code })),
+                  ];
 
                   return (
                     <div
-                      key={`${round.roundNumber}-${round.startedAt}`}
-                      className="rounded-lg border border-zinc-200 bg-white p-3.5 dark:border-zinc-800 dark:bg-zinc-900/80"
+                      key={event.id}
+                      className={`rounded-lg border bg-white p-3.5 dark:bg-zinc-900/80 ${eventToneBorder}`}
                     >
+                      {/* Row 1: Round & Event Label + Independent Review Mode Badge */}
                       <div className="flex flex-wrap items-start justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-2 text-xs">
                           <span className="rounded-md bg-zinc-900 px-2 py-0.5 font-mono text-[11px] font-semibold text-white dark:bg-zinc-100 dark:text-zinc-900">
-                            第 {round.roundNumber} 轮
+                            第 {event.roundNumber} 轮
                           </span>
-                          <span className="inline-flex items-center gap-1 font-medium text-zinc-800 dark:text-zinc-200">
-                            <span>{fromStepInfo.shortLabel}</span>
-                            <ArrowRight className="h-3 w-3 text-zinc-400" />
-                            <span>
-                              {round.inProgress
-                                ? "审核排队中..."
-                                : toStepInfo?.shortLabel ?? round.toStep}
+                          <span className="font-semibold text-zinc-900 dark:text-zinc-100">
+                            {event.eventLabel}
+                          </span>
+                          {prevStepInfo && (
+                            <span className="inline-flex items-center gap-1 rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[10px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">
+                              <span>{prevStepInfo.shortLabel}</span>
+                              <ArrowRight className="h-2.5 w-2.5" />
+                              <span>{curStepInfo.shortLabel}</span>
                             </span>
-                          </span>
-                          <span className="font-mono text-[11px] text-zinc-500 tabular-nums dark:text-zinc-400">
-                            耗时：{formatCompactDuration(elapsed)}
-                          </span>
+                          )}
                         </div>
 
-                        <ReviewModeBadge inference={roundInference} variant="round" />
+                        <ReviewModeBadge inference={eventInference} variant="round" />
                       </div>
 
+                      {/* Row 2: Official updated timestamp & round duration */}
                       <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-zinc-500 dark:text-zinc-400">
                         <span>
-                          开始：{formatTimestamp(round.startedAt) ?? "—"}
-                          {round.startedFromApiTimestamp ? "（接口时间戳）" : "（本地观测）"}
+                          官方 updated：
+                          <span className="font-mono text-zinc-700 dark:text-zinc-300">
+                            {formatTimestamp(event.apiUpdatedMs) ?? "接口未提供"}
+                          </span>
                         </span>
                         <span>
-                          结束：
-                          {round.inProgress
-                            ? "进行中"
-                            : formatTimestamp(round.endedAt) ?? "—"}
+                          本地捕获：
+                          <span className="font-mono text-zinc-700 dark:text-zinc-300">
+                            {formatTimestamp(event.observedAt)}
+                          </span>
                         </span>
+                        {liveElapsed !== null && (
+                          <span className="font-mono font-semibold text-indigo-600 tabular-nums dark:text-indigo-400">
+                            耗时 {formatCompactDuration(liveElapsed)}
+                            {event.durationSource === "api_updated"
+                              ? "（官方时间差）"
+                              : event.inProgress
+                              ? "（进行中）"
+                              : "（本地观测）"}
+                          </span>
+                        )}
                       </div>
 
+                      {/* Row 3: Review inference basis */}
                       <p className="mt-1.5 text-[11px] text-zinc-600 dark:text-zinc-300">
-                        研判依据：{roundInference.reason}
+                        研判依据：{eventInference.reason}
                       </p>
 
-                      {(round.rejectionReasons.length > 0 || round.errorIds.length > 0) && (
-                        <div className="mt-2 flex flex-wrap gap-1.5">
-                          {[...round.rejectionReasons, ...round.errorIds].map((code, idx) => {
-                            const resolved = resolveDiagnosticCode(code);
-                            return (
-                              <span
-                                key={`${code}-${idx}`}
-                                className="inline-flex items-center gap-1 rounded border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300"
-                              >
-                                <span className="font-medium">{resolved.title}</span>
-                                <span className="font-mono text-[10px] opacity-80">({code})</span>
-                              </span>
-                            );
-                          })}
+                      {/* Row 4: Captured rejectionReasons / errorIds pills with Chinese translation + advice */}
+                      {combinedCodes.length > 0 && (
+                        <div className="mt-2.5 space-y-1.5">
+                          <div className="flex flex-wrap gap-1.5">
+                            {combinedCodes.map((entry, idx) => {
+                              const resolved = resolveDiagnosticCode(entry.code);
+                              const isDanger = resolved.severity === "danger";
+                              return (
+                                <span
+                                  key={`${entry.source}-${entry.code}-${idx}`}
+                                  title={resolved.advice}
+                                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] ${
+                                    isDanger
+                                      ? "border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-500/35 dark:bg-rose-500/15 dark:text-rose-200"
+                                      : "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/35 dark:bg-amber-500/15 dark:text-amber-200"
+                                  }`}
+                                >
+                                  <span className="font-semibold">{resolved.title}</span>
+                                  <span className="font-mono text-[10px] opacity-80">
+                                    {entry.code}
+                                  </span>
+                                </span>
+                              );
+                            })}
+                          </div>
+                          <div className="space-y-0.5 pl-0.5 text-[11px] text-zinc-500 dark:text-zinc-400">
+                            {combinedCodes.map((entry, idx) => {
+                              const resolved = resolveDiagnosticCode(entry.code);
+                              return (
+                                <div key={`adv-${entry.code}-${idx}`}>
+                                  · <span className="font-mono text-[10px]">{entry.code}</span>：{resolved.advice}
+                                </div>
+                              );
+                            })}
+                          </div>
                         </div>
                       )}
+
+                      {/* Row 5: Expandable Raw JSON Snapshot for this round */}
+                      <div className="mt-2.5 border-t border-zinc-100 pt-2 dark:border-zinc-800/80">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedSnapshotIds((prev) => ({
+                              ...prev,
+                              [event.id]: !prev[event.id],
+                            }))
+                          }
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-500 transition hover:text-indigo-600 dark:text-zinc-400 dark:hover:text-indigo-400"
+                        >
+                          <Code2 className="h-3 w-3" />
+                          <span>{isExpanded ? "收起当时原始 JSON 快照" : "查看当时原始 JSON 快照"}</span>
+                          {isExpanded ? (
+                            <ChevronUp className="h-3 w-3" />
+                          ) : (
+                            <ChevronDown className="h-3 w-3" />
+                          )}
+                        </button>
+
+                        {isExpanded && (
+                          <pre className="mt-2 max-h-60 overflow-auto rounded-md bg-zinc-950 p-3 font-mono text-[11px] leading-relaxed text-emerald-300">
+                            {JSON.stringify(event.rawPayload, null, 2)}
+                          </pre>
+                        )}
+                      </div>
                     </div>
                   );
                 })}
@@ -795,6 +1045,15 @@ export function DiagnosticCard({
                 <Copy className="h-3.5 w-3.5" />
               )}
               <span>{copiedJson ? "已复制 JSON" : "复制 JSON"}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleExportAuditLog}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 transition hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>导出完整追踪日志 (JSON)</span>
             </button>
 
             {onJumpToProgramOrgs && (result.programId || theme?.orgSearchUrl) && (

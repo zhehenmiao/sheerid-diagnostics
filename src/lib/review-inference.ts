@@ -139,6 +139,8 @@ export function inferReviewMode(
   const docRejectionCount =
     typeof fullVerification?.docUploadRejectionCount === "number"
       ? fullVerification.docUploadRejectionCount
+      : typeof fullVerification?.rejectionCount === "number"
+      ? fullVerification.rejectionCount
       : 0;
 
   const estimatedRaw =
@@ -414,7 +416,9 @@ export function inferReviewMode(
     const hasRejections =
       docRejectionCount > 0 ||
       (Array.isArray(fullVerification?.rejectionReasons) &&
-        fullVerification.rejectionReasons.length > 0);
+        fullVerification.rejectionReasons.length > 0) ||
+      (Array.isArray(fullVerification?.docUploadRejectionReasons) &&
+        fullVerification.docUploadRejectionReasons.length > 0);
 
     if (currentStep === "docUpload" && hasRejections) {
       return {

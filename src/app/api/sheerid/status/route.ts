@@ -110,6 +110,33 @@ export async function GET(request: NextRequest) {
     }
 
     if (verificationRes.status === 429) {
+      const errorIds = Array.isArray(rawData?.errorIds)
+        ? rawData.errorIds.map((e) => String(e))
+        : [];
+      const isPureRateLimitCode =
+        errorIds.length > 0 &&
+        errorIds.every((id) => id.toLowerCase() === "apiratelimitexceeded");
+      const hasBusinessVerificationPayload = Boolean(
+        rawData &&
+          (rawData.currentStep || rawData.verificationId) &&
+          errorIds.length > 0 &&
+          !isPureRateLimitCode
+      );
+
+      if (hasBusinessVerificationPayload) {
+        const body: StatusProxyResponse = {
+          ok: true,
+          httpStatus: 429,
+          verificationId,
+          programId: resolvedProgramId,
+          fetchedAt,
+          upstreamUrl: verificationRes.url,
+          data: rawData,
+          theme: resolvedTheme,
+        };
+        return NextResponse.json(body, { status: 200, headers: NO_CACHE_HEADERS });
+      }
+
       const body: StatusProxyResponse = {
         ok: false,
         httpStatus: 429,
