@@ -1,7 +1,7 @@
 "use client";
 
 import React from "react";
-import { Bot, Cpu, HelpCircle, ShieldAlert, UserCheck } from "lucide-react";
+import { Bot, Clock, Cpu, HelpCircle, ShieldAlert, UserCheck } from "lucide-react";
 import type { ReviewInferenceResult, ReviewInferenceType } from "@/lib/sheerid-types";
 
 interface BadgeVisualStyle {
@@ -70,6 +70,28 @@ function getReviewModeStyle(type: ReviewInferenceType): BadgeVisualStyle {
           "bg-orange-100/90 text-orange-800 dark:bg-orange-500/25 dark:text-orange-200",
         Icon: UserCheck,
         shortTag: "疑似人工排队",
+      };
+    case "pending_observing":
+      return {
+        badgeClass:
+          "border-indigo-200 bg-indigo-50 text-indigo-700 dark:border-indigo-500/35 dark:bg-indigo-500/15 dark:text-indigo-300",
+        panelClass:
+          "border-indigo-200/80 bg-indigo-50/45 dark:border-indigo-500/25 dark:bg-indigo-950/20",
+        confidenceClass:
+          "bg-indigo-100/90 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200",
+        Icon: Clock,
+        shortTag: "审核观测中",
+      };
+    case "not_started":
+      return {
+        badgeClass:
+          "border-zinc-200 bg-zinc-100 text-zinc-600 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-400",
+        panelClass:
+          "border-zinc-200/90 bg-zinc-50/70 dark:border-zinc-800 dark:bg-zinc-950/40",
+        confidenceClass:
+          "bg-zinc-200/80 text-zinc-700 dark:bg-zinc-700 dark:text-zinc-300",
+        Icon: Clock,
+        shortTag: "未进入审核",
       };
     default:
       return {

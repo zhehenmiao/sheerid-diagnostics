@@ -443,26 +443,6 @@ export function computeNextTraceState(
           prevEvent && prevEvent.currentStep === "pending" ? prevEvent.observedAt : nowMs;
         activeRound.startedAt = repairTime;
         activeRound.startedFromApiTimestamp = false;
-      } else if (
-        !activeRound.startedFromApiTimestamp &&
-        trace.rounds.length === 1 &&
-        apiUpdatedMs !== null &&
-        apiUpdatedMs <= nowMs &&
-        apiUpdatedMs < activeRound.startedAt &&
-        (prevUpdatedMs === null || apiUpdatedMs >= prevUpdatedMs)
-      ) {
-        // Self-heal Round 1 only when apiUpdatedMs is genuinely Round 1's entry timestamp
-        const firstNonPendingUpdated = trace.snapshots.find(
-          (s) => s.step !== "pending" && s.apiUpdatedMs !== null
-        )?.apiUpdatedMs;
-        if (
-          firstNonPendingUpdated === undefined ||
-          firstNonPendingUpdated === null ||
-          apiUpdatedMs > firstNonPendingUpdated
-        ) {
-          activeRound.startedAt = apiUpdatedMs;
-          activeRound.startedFromApiTimestamp = true;
-        }
       }
       activeRound.errorIds = errors;
     }
@@ -696,18 +676,14 @@ export function computeNextTraceState(
 }
 
 function repairPollutedRounds(trace: VerificationTraceState): VerificationTraceState {
-  if (!Array.isArray(trace.rounds) || trace.rounds.length < 2) return trace;
+  if (!Array.isArray(trace.rounds) || trace.rounds.length === 0) return trace;
   const auditEvents = Array.isArray(trace.auditHistory) ? trace.auditHistory : [];
   let changed = false;
 
   const repairedRounds = trace.rounds.map((r, idx) => {
-    if (idx === 0) return r;
-    const prev = trace.rounds[idx - 1];
-    const prevBoundary = prev.endedAt ?? prev.startedAt;
-    const polluted = r.startedAt <= prevBoundary && r.toStep !== "error";
-
-    if (!polluted) return r;
-
+    const matchingSubmit = auditEvents.find(
+      (ev) => ev.roundNumber === r.roundNumber && ev.eventType === "submitted"
+    );
     const matchingOutcome = auditEvents.find(
       (ev) =>
         ev.roundNumber === r.roundNumber &&
@@ -716,9 +692,43 @@ function repairPollutedRounds(trace: VerificationTraceState): VerificationTraceS
           ev.eventType === "fast_rejected" ||
           ev.eventType === "approved")
     );
-    const matchingSubmit = auditEvents.find(
-      (ev) => ev.roundNumber === r.roundNumber && ev.eventType === "submitted"
-    );
+
+    // Case 1 (Round 1): detect if `startedAt` was polluted by an earlier non-pending step's frozen `apiUpdatedMs`
+    if (idx === 0 && r.startedFromApiTimestamp && matchingSubmit) {
+      const submitIdx = auditEvents.indexOf(matchingSubmit);
+      const priorEventHasSameUpdated =
+        submitIdx > 0 &&
+        auditEvents
+          .slice(0, submitIdx)
+          .some((ev) => ev.apiUpdatedMs !== null && ev.apiUpdatedMs === r.startedAt);
+
+      if (priorEventHasSameUpdated) {
+        changed = true;
+        if (r.inProgress) {
+          return {
+            ...r,
+            startedAt: matchingSubmit.observedAt,
+            startedFromApiTimestamp: false,
+          };
+        }
+        const endMs = matchingOutcome?.observedAt ?? r.endedAt ?? matchingSubmit.observedAt;
+        return {
+          ...r,
+          startedAt: matchingSubmit.observedAt,
+          endedAt: endMs,
+          durationMs: Math.max(0, endMs - matchingSubmit.observedAt),
+          startedFromApiTimestamp: false,
+        };
+      }
+    }
+
+    // Case 2 (Round 2+): detect if `startedAt` reused an earlier round's frozen timestamp
+    if (idx === 0) return r;
+    const prev = trace.rounds[idx - 1];
+    const prevBoundary = prev.endedAt ?? prev.startedAt;
+    const polluted = r.startedAt <= prevBoundary && r.toStep !== "error";
+
+    if (!polluted) return r;
 
     if (matchingOutcome && matchingOutcome.reviewDurationMs !== null) {
       changed = true;
