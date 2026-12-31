@@ -695,13 +695,73 @@ export function computeNextTraceState(
   return trace;
 }
 
+function repairPollutedRounds(trace: VerificationTraceState): VerificationTraceState {
+  if (!Array.isArray(trace.rounds) || trace.rounds.length < 2) return trace;
+  const auditEvents = Array.isArray(trace.auditHistory) ? trace.auditHistory : [];
+  let changed = false;
+
+  const repairedRounds = trace.rounds.map((r, idx) => {
+    if (idx === 0) return r;
+    const prev = trace.rounds[idx - 1];
+    const prevBoundary = prev.endedAt ?? prev.startedAt;
+    const polluted = r.startedAt <= prevBoundary && r.toStep !== "error";
+
+    if (!polluted) return r;
+
+    const matchingOutcome = auditEvents.find(
+      (ev) =>
+        ev.roundNumber === r.roundNumber &&
+        ev.reviewDurationMs !== null &&
+        (ev.eventType === "rejected" ||
+          ev.eventType === "fast_rejected" ||
+          ev.eventType === "approved")
+    );
+    const matchingSubmit = auditEvents.find(
+      (ev) => ev.roundNumber === r.roundNumber && ev.eventType === "submitted"
+    );
+
+    if (matchingOutcome && matchingOutcome.reviewDurationMs !== null) {
+      changed = true;
+      const endMs = matchingOutcome.observedAt;
+      const startMs = matchingSubmit
+        ? matchingSubmit.observedAt
+        : Math.max(prevBoundary, endMs - matchingOutcome.reviewDurationMs);
+      return {
+        ...r,
+        startedAt: startMs,
+        endedAt: endMs,
+        durationMs: matchingOutcome.reviewDurationMs,
+        startedFromApiTimestamp: false,
+      };
+    }
+    if (r.inProgress && matchingSubmit) {
+      changed = true;
+      return {
+        ...r,
+        startedAt: matchingSubmit.observedAt,
+        startedFromApiTimestamp: false,
+      };
+    }
+    return r;
+  });
+
+  return changed ? { ...trace, rounds: repairedRounds } : trace;
+}
+
 function loadAllTraces(): Record<string, VerificationTraceState> {
   if (!isBrowser()) return {};
   try {
     const raw = window.localStorage.getItem(TRACES_KEY);
     if (!raw) return {};
     const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" ? parsed : {};
+    if (!parsed || typeof parsed !== "object") return {};
+    const repaired: Record<string, VerificationTraceState> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (v && typeof v === "object") {
+        repaired[k] = repairPollutedRounds(v as VerificationTraceState);
+      }
+    }
+    return repaired;
   } catch {
     return {};
   }
@@ -745,7 +805,9 @@ export function recordVerificationObservation(
   const map = loadAllTraces();
   const existing = map[key] ?? null;
 
-  const nextTrace = computeNextTraceState(existing, verificationId, data, nowMs);
+  const nextTrace = repairPollutedRounds(
+    computeNextTraceState(existing, verificationId, data, nowMs)
+  );
   map[key] = nextTrace;
   saveAllTraces(map);
   return nextTrace;
