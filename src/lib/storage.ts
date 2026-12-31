@@ -403,6 +403,9 @@ export function computeNextTraceState(
       ? trace.rounds[trace.rounds.length - 1]
       : null;
 
+  let closedRoundDurationMs: number | null = null;
+  let closedRoundDurationSource: "api_updated" | "local_observed" | null = null;
+
   if (step === "pending") {
     // Only trust SheerID's `updated` as this round's start timestamp if it STRICTLY advanced
     // beyond the previous observation's `updated` (SheerID often freezes `updated` after Round 1!).
@@ -464,28 +467,35 @@ export function computeNextTraceState(
       activeRound.errorIds = errors;
     }
   } else if (activeRound) {
-    const elapsed = computeElapsedFromPrev();
-    activeRound.endedAt = apiUpdatedMs && apiUpdatedMs >= activeRound.startedAt ? apiUpdatedMs : nowMs;
-    activeRound.durationMs =
-      elapsed.source === "api_updated" && elapsed.ms !== null
-        ? elapsed.ms
-        : Math.max(0, nowMs - activeRound.startedAt);
+    const apiEndedAdvanced =
+      apiUpdatedMs !== null && apiUpdatedMs > activeRound.startedAt;
+    activeRound.endedAt = apiEndedAdvanced ? apiUpdatedMs! : nowMs;
+    activeRound.durationMs = Math.max(0, activeRound.endedAt - activeRound.startedAt);
     activeRound.toStep = step;
     activeRound.inProgress = false;
     activeRound.rejectionReasons = reasons;
     activeRound.errorIds = errors;
+
+    closedRoundDurationMs = activeRound.durationMs;
+    closedRoundDurationSource =
+      apiEndedAdvanced && activeRound.startedFromApiTimestamp
+        ? "api_updated"
+        : "local_observed";
   } else if (prevSnap && shouldRecordChange) {
     const sawDocBefore = trace.snapshots.some(
       (s) => s.step === "docUpload" || s.step === "pending"
     );
     const elapsed = computeElapsedFromPrev();
+    const useApiBounds = elapsed.source === "api_updated" && prevEvent?.apiUpdatedMs !== null && apiUpdatedMs !== null;
+    const boundStart = useApiBounds ? prevEvent!.apiUpdatedMs! : prevSnap.observedAt;
+    const boundEnd = useApiBounds ? apiUpdatedMs! : nowMs;
 
     if (step === "success") {
       trace.rounds.push({
         roundNumber: trace.rounds.length + 1,
-        startedAt: prevEvent?.apiUpdatedMs ?? prevSnap.observedAt,
-        endedAt: apiUpdatedMs ?? nowMs,
-        durationMs: elapsed.ms ?? Math.max(0, nowMs - prevSnap.observedAt),
+        startedAt: boundStart,
+        endedAt: boundEnd,
+        durationMs: elapsed.ms ?? Math.max(0, boundEnd - boundStart),
         fromStep: prevSnap.step,
         toStep: "success",
         inProgress: false,
@@ -496,9 +506,9 @@ export function computeNextTraceState(
     } else if (step === "error") {
       trace.rounds.push({
         roundNumber: trace.rounds.length + 1,
-        startedAt: prevEvent?.apiUpdatedMs ?? prevSnap.observedAt,
-        endedAt: apiUpdatedMs ?? nowMs,
-        durationMs: elapsed.ms ?? Math.max(0, nowMs - prevSnap.observedAt),
+        startedAt: boundStart,
+        endedAt: boundEnd,
+        durationMs: elapsed.ms ?? Math.max(0, boundEnd - boundStart),
         fromStep: prevSnap.step,
         toStep: "error",
         inProgress: false,
@@ -514,9 +524,9 @@ export function computeNextTraceState(
       // Fast OCR auto-reject occurred between two poll cycles!
       trace.rounds.push({
         roundNumber: trace.rounds.length + 1,
-        startedAt: prevEvent?.apiUpdatedMs ?? prevSnap.observedAt,
-        endedAt: apiUpdatedMs ?? nowMs,
-        durationMs: elapsed.ms ?? Math.max(0, nowMs - prevSnap.observedAt),
+        startedAt: boundStart,
+        endedAt: boundEnd,
+        durationMs: elapsed.ms ?? Math.max(0, boundEnd - boundStart),
         fromStep: "docUpload",
         toStep: "docUpload",
         inProgress: false,
@@ -590,8 +600,8 @@ export function computeNextTraceState(
       roundNumber = rejIdx;
       eventLabel =
         rejIdx === 1 ? "第 1 次被拒，要求补件" : `第 ${rejIdx - 1} 次补件被拒，要求重新上传`;
-      reviewDurationMs = elapsed.ms;
-      durationSource = elapsed.source;
+      reviewDurationMs = closedRoundDurationMs ?? elapsed.ms;
+      durationSource = closedRoundDurationSource ?? elapsed.source;
     } else if (
       step === "docUpload" &&
       prevStep === "docUpload" &&
@@ -611,20 +621,20 @@ export function computeNextTraceState(
       roundNumber = Math.max(1, priorSubmissions || trace.rounds.length || 1);
       eventLabel =
         priorSubmissions > 1 ? `第 ${priorSubmissions - 1} 次补件审核通过` : "验证已通过";
-      reviewDurationMs = elapsed.ms;
-      durationSource = elapsed.source;
+      reviewDurationMs = closedRoundDurationMs ?? elapsed.ms;
+      durationSource = closedRoundDurationSource ?? elapsed.source;
     } else if (step === "error" && hasLimitLockError(errors)) {
       eventType = "limit_locked";
       roundNumber = Math.max(1, priorRejections + 1, rejCount ?? 1);
       eventLabel = "达到上限锁死（无法继续补件）";
-      reviewDurationMs = elapsed.ms;
-      durationSource = elapsed.source;
+      reviewDurationMs = closedRoundDurationMs ?? elapsed.ms;
+      durationSource = closedRoundDurationSource ?? elapsed.source;
     } else if (step === "error") {
       eventType = "failed";
       roundNumber = Math.max(1, trace.rounds.length || 1);
       eventLabel = "验证异常失败";
-      reviewDurationMs = elapsed.ms;
-      durationSource = elapsed.source;
+      reviewDurationMs = closedRoundDurationMs ?? elapsed.ms;
+      durationSource = closedRoundDurationSource ?? elapsed.source;
     } else {
       eventType = "step_changed";
       eventLabel = `状态流转：${getStepInfo(prevStep).shortLabel} → ${getStepInfo(step).shortLabel}`;

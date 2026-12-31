@@ -212,10 +212,13 @@ export function inferReviewMode(
       };
     }
 
-    // 2. 系统风控 / 规则引擎秒拦
+    // 2. 系统风控 / 规则引擎秒拦（注：若已通过 success，不能标为“规则秒拦”，归入 OCR 秒过机审）
     if (
       roundSystemErr ||
-      (!roundRecord.inProgress && durationMs !== null && durationMs < 10_000)
+      (!roundRecord.inProgress &&
+        roundRecord.toStep !== "success" &&
+        durationMs !== null &&
+        durationMs < 10_000)
     ) {
       const reasonDetail = roundSystemErr
         ? `命中系统级风控/次数规则（${roundSystemErr}），由规则引擎自动拦截，未进入人工审核`
@@ -225,6 +228,25 @@ export function inferReviewMode(
         type: "auto_rule",
         confidence: "极高",
         reason: reasonDetail,
+        durationMs,
+        durationText,
+        isPostHoc: false,
+      };
+    }
+
+    // Fast OCR approval (< 10s after uploading doc -> success)
+    if (
+      !roundRecord.inProgress &&
+      roundRecord.toStep === "success" &&
+      roundRecord.sawDocUpload &&
+      durationMs !== null &&
+      durationMs < 10_000
+    ) {
+      return {
+        label: "高概率机审（OCR 秒过）",
+        type: "auto_ml",
+        confidence: "高",
+        reason: `上传材料后仅耗时 ${Math.max(0, Math.round(durationMs / 1000))} 秒即审核通过，符合自动 OCR 快速核验特征`,
         durationMs,
         durationText,
         isPostHoc: false,
@@ -383,7 +405,7 @@ export function inferReviewMode(
       label: "审核进行中（持续观测）",
       type: "pending_observing",
       confidence: "低",
-      reason: `当前在 pending 停留 ${elapsedText}，尚在机审响应窗口内，建议开启自动轮询观察`,
+      reason: `当前在 pending 停留 ${elapsedText}，尚在机审响应窗口内，建议开启 5 秒高频轮询持续记录`,
       durationMs: elapsedMs,
       durationText: elapsedText,
       isPostHoc: false,

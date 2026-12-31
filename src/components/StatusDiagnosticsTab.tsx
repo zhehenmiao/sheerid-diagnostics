@@ -197,6 +197,7 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
   } | null>(null);
   const pollInFlightRef = useRef(false);
   const cachedThemeRef = useRef<StatusProxyResponse["theme"]>(null);
+  const queryGenerationRef = useRef(0);
   const [activeTargetId, setActiveTargetId] = useState<string | null>(null);
 
   useEffect(() => {
@@ -257,21 +258,25 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
       if (params.silent) {
         pollInFlightRef.current = true;
       } else {
+        queryGenerationRef.current += 1;
         setSingleLoading(true);
         setSingleError(null);
         setTerminalToast(null);
         setFlashingTitle(null);
       }
 
+      const requestGen = queryGenerationRef.current;
       const trackedAt = getOrRecordFirstTrackedAt(params.verificationId);
-      setSingleFirstTrackedAt(trackedAt);
-      setSingleSourceUrl(params.sourceUrl);
-      activeSingleQueryRef.current = {
-        verificationId: params.verificationId,
-        programId: params.programId,
-        sourceUrl: params.sourceUrl,
-      };
-      setActiveTargetId(params.verificationId);
+      if (!params.silent) {
+        setSingleFirstTrackedAt(trackedAt);
+        setSingleSourceUrl(params.sourceUrl);
+        activeSingleQueryRef.current = {
+          verificationId: params.verificationId,
+          programId: params.programId,
+          sourceUrl: params.sourceUrl,
+        };
+        setActiveTargetId(params.verificationId);
+      }
 
       try {
         const canReuseTheme =
@@ -283,6 +288,34 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
           skipTheme: canReuseTheme,
         });
 
+        const nextTrace = recordVerificationObservation(params.verificationId, rawRes.data);
+        if (nextTrace) {
+          setTraceMap((prev) => ({
+            ...prev,
+            [params.verificationId.toLowerCase()]: nextTrace,
+          }));
+        }
+
+        const nextHistory = upsertHistoryRecord({
+          verificationId: params.verificationId,
+          programId: rawRes.programId ?? params.programId,
+          lastStep: rawRes.data?.currentStep ?? (rawRes.ok ? null : "error"),
+          country: rawRes.data?.country ?? rawRes.theme?.countries?.[0] ?? null,
+          programName: rawRes.theme?.programName ?? rawRes.theme?.brandName ?? null,
+          sourceUrl: params.sourceUrl,
+        });
+        setHistory(nextHistory);
+
+        // Guard against race conditions: if user switched to another verification while this request was in-flight,
+        // do NOT overwrite the currently displayed screen!
+        if (
+          requestGen !== queryGenerationRef.current ||
+          activeSingleQueryRef.current?.verificationId.toLowerCase() !==
+            params.verificationId.toLowerCase()
+        ) {
+          return;
+        }
+
         const mergedTheme = rawRes.theme ?? (canReuseTheme ? cachedThemeRef.current : null);
         if (rawRes.theme) {
           cachedThemeRef.current = rawRes.theme;
@@ -291,18 +324,11 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
         }
 
         const res: StatusProxyResponse = { ...rawRes, theme: mergedTheme };
-        const nextTrace = recordVerificationObservation(params.verificationId, res.data);
         const step = res.data?.currentStep ?? null;
         const isTerminal = step === "success" || step === "error";
 
         setSingleResult(res);
         setSingleTrace(nextTrace);
-        if (nextTrace) {
-          setTraceMap((prev) => ({
-            ...prev,
-            [params.verificationId.toLowerCase()]: nextTrace,
-          }));
-        }
         setSingleLoading(false);
 
         if (isTerminal) {
@@ -319,26 +345,14 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
           const nextInterval = res.ok ? preferredPollSec : 0;
           setPollIntervalSec(nextInterval);
           setCountdown(nextInterval || DEFAULT_POLL_INTERVAL_SEC);
-        } else {
-          setCountdown(pollIntervalSec || DEFAULT_POLL_INTERVAL_SEC);
         }
-
-        const nextHistory = upsertHistoryRecord({
-          verificationId: params.verificationId,
-          programId: res.programId ?? params.programId,
-          lastStep: res.data?.currentStep ?? (res.ok ? null : "error"),
-          country: res.data?.country ?? res.theme?.countries?.[0] ?? null,
-          programName: res.theme?.programName ?? res.theme?.brandName ?? null,
-          sourceUrl: params.sourceUrl,
-        });
-        setHistory(nextHistory);
       } finally {
         if (params.silent) {
           pollInFlightRef.current = false;
         }
       }
     },
-    [fetchStatusForItem, pollIntervalSec, preferredPollSec]
+    [fetchStatusForItem, preferredPollSec]
   );
 
   const handleSingleSubmit = async (e?: React.FormEvent) => {
@@ -1036,7 +1050,11 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
                 </button>
                 <button
                   type="button"
-                  onClick={() => setHistory(clearHistory())}
+                  onClick={() => {
+                    setHistory(clearHistory());
+                    setHistoryFilter("all");
+                    setHistorySearch("");
+                  }}
                   className="text-xs text-zinc-400 transition hover:text-rose-500"
                 >
                   清空
