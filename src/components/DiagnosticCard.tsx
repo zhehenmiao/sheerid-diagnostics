@@ -3,6 +3,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
+  ArrowRight,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -12,12 +13,17 @@ import {
   Copy,
   ExternalLink,
   Globe,
+  ListChecks,
   RefreshCw,
   School,
   ShieldAlert,
   Timer,
   XCircle,
 } from "lucide-react";
+import {
+  formatCompactDuration,
+  inferReviewMode,
+} from "@/lib/review-inference";
 import {
   formatDurationMs,
   formatReviewTime,
@@ -28,11 +34,16 @@ import {
   TIMELINE_MILESTONES,
 } from "@/lib/sheerid-dictionaries";
 import { CountryFlag } from "./CountryFlag";
-import type { StatusProxyResponse } from "@/lib/sheerid-types";
+import { ReviewModeBadge } from "./ReviewModeBadge";
+import type {
+  StatusProxyResponse,
+  VerificationTraceState,
+} from "@/lib/sheerid-types";
 
 interface DiagnosticCardProps {
   result: StatusProxyResponse;
   firstTrackedAt: number;
+  trace?: VerificationTraceState | null;
   sourceUrl?: string | null;
   isRefreshing?: boolean;
   autoPollEnabled?: boolean;
@@ -91,6 +102,7 @@ function toneBadgeClasses(tone: "info" | "warning" | "success" | "danger" | "neu
 export function DiagnosticCard({
   result,
   firstTrackedAt,
+  trace,
   sourceUrl,
   isRefreshing = false,
   autoPollEnabled = false,
@@ -121,6 +133,19 @@ export function DiagnosticCard({
   const updatedFormatted = formatTimestamp(data?.updated);
   const firstTrackedFormatted = formatTimestamp(firstTrackedAt);
   const monitoredDuration = formatDurationMs(nowMs - firstTrackedAt);
+
+  const rounds = trace?.rounds ?? [];
+  const snapshots = trace?.snapshots ?? [];
+
+  const overallInference = useMemo(() => {
+    if (!data) return null;
+    return inferReviewMode(null, data, {
+      nowMs,
+      snapshots,
+      rounds,
+      firstTrackedAt,
+    });
+  }, [data, nowMs, snapshots, rounds, firstTrackedAt]);
 
   // Normalize rejectionReasons and errorIds
   const diagnosticItems = useMemo(() => {
@@ -378,6 +403,11 @@ export function DiagnosticCard({
           </div>
         </div>
 
+        {/* Review Mode Heuristic Summary (Non-official inference) */}
+        {overallInference && (
+          <ReviewModeBadge inference={overallInference} variant="summary" />
+        )}
+
         {/* Highlighted Rejection Reasons & Error Diagnostics */}
         {(diagnosticItems.length > 0 || data?.systemErrorMessage) && (
           <div className="space-y-2.5">
@@ -628,6 +658,119 @@ export function DiagnosticCard({
           </div>
         </div>
 
+        {/* Round-by-Round Review Timeline */}
+        {data && (
+          <div className="space-y-2.5 rounded-lg border border-zinc-200/90 bg-zinc-50/50 p-4 dark:border-zinc-800 dark:bg-zinc-950/35">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-700 dark:text-zinc-200">
+                <ListChecks className="h-3.5 w-3.5 text-indigo-500" />
+                <span>逐轮审核记录</span>
+                <span className="rounded-full bg-zinc-200/80 px-1.5 py-0.5 font-mono text-[10px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">
+                  {rounds.length} 轮
+                </span>
+              </div>
+              <span className="text-[11px] text-zinc-400 dark:text-zinc-500">
+                每轮独立基于实时状态流转与耗时进行机审/人工研判
+              </span>
+            </div>
+
+            {rounds.length === 0 ? (
+              <div className="rounded-md border border-dashed border-zinc-200 bg-white/70 px-3.5 py-3 text-xs text-zinc-500 dark:border-zinc-800 dark:bg-zinc-900/50 dark:text-zinc-400">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    暂无本地逐轮过程快照（首次粘贴事后链接或尚未进入审核排队）。
+                  </span>
+                  {overallInference && (
+                    <ReviewModeBadge inference={overallInference} variant="pill" />
+                  )}
+                </div>
+                <p className="mt-1 text-[11px] text-zinc-400 dark:text-zinc-500">
+                  开启上方「30s 自动轮询」或每次提交补件后刷新一次，即可自动记录每一轮的起止耗时与独立研判结果。
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {rounds.map((round) => {
+                  const roundInference = inferReviewMode(round, data, {
+                    nowMs,
+                    snapshots,
+                    rounds,
+                    firstTrackedAt,
+                  });
+                  const elapsed = round.inProgress
+                    ? Math.max(0, nowMs - round.startedAt)
+                    : round.durationMs;
+                  const fromStepInfo = getStepInfo(round.fromStep);
+                  const toStepInfo = round.toStep ? getStepInfo(round.toStep) : null;
+
+                  return (
+                    <div
+                      key={`${round.roundNumber}-${round.startedAt}`}
+                      className="rounded-lg border border-zinc-200 bg-white p-3.5 dark:border-zinc-800 dark:bg-zinc-900/80"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <span className="rounded-md bg-zinc-900 px-2 py-0.5 font-mono text-[11px] font-semibold text-white dark:bg-zinc-100 dark:text-zinc-900">
+                            第 {round.roundNumber} 轮
+                          </span>
+                          <span className="inline-flex items-center gap-1 font-medium text-zinc-800 dark:text-zinc-200">
+                            <span>{fromStepInfo.shortLabel}</span>
+                            <ArrowRight className="h-3 w-3 text-zinc-400" />
+                            <span>
+                              {round.inProgress
+                                ? "审核排队中..."
+                                : toStepInfo?.shortLabel ?? round.toStep}
+                            </span>
+                          </span>
+                          <span className="font-mono text-[11px] text-zinc-500 tabular-nums dark:text-zinc-400">
+                            耗时：{formatCompactDuration(elapsed)}
+                          </span>
+                        </div>
+
+                        <ReviewModeBadge inference={roundInference} variant="round" />
+                      </div>
+
+                      <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-zinc-500 dark:text-zinc-400">
+                        <span>
+                          开始：{formatTimestamp(round.startedAt) ?? "—"}
+                          {round.startedFromApiTimestamp ? "（接口时间戳）" : "（本地观测）"}
+                        </span>
+                        <span>
+                          结束：
+                          {round.inProgress
+                            ? "进行中"
+                            : formatTimestamp(round.endedAt) ?? "—"}
+                        </span>
+                      </div>
+
+                      <p className="mt-1.5 text-[11px] text-zinc-600 dark:text-zinc-300">
+                        研判依据：{roundInference.reason}
+                      </p>
+
+                      {(round.rejectionReasons.length > 0 || round.errorIds.length > 0) && (
+                        <div className="mt-2 flex flex-wrap gap-1.5">
+                          {[...round.rejectionReasons, ...round.errorIds].map((code, idx) => {
+                            const resolved = resolveDiagnosticCode(code);
+                            return (
+                              <span
+                                key={`${code}-${idx}`}
+                                className="inline-flex items-center gap-1 rounded border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300"
+                              >
+                                <span className="font-medium">{resolved.title}</span>
+                                <span className="font-mono text-[10px] opacity-80">({code})</span>
+                              </span>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Quick Action Footer */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-200/80 pt-3.5 dark:border-zinc-800">
           <div className="flex flex-wrap items-center gap-2">
@@ -703,6 +846,11 @@ export function DiagnosticCard({
             </pre>
           </div>
         )}
+
+        {/* Transparent Heuristic Disclaimer */}
+        <p className="pt-1 text-[11px] text-zinc-400/90 dark:text-zinc-500">
+          * 审核方式基于 SheerID 接口状态流转与真实耗时特征推断，仅供参考。
+        </p>
       </div>
     </div>
   );

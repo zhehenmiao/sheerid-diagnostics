@@ -115,3 +115,58 @@ export interface TrackingHistoryItem {
   programName: string | null;
   sourceUrl: string | null;
 }
+
+export interface VerificationSnapshot {
+  observedAt: number;
+  step: string;
+  docUploadRejectionCount: number | null;
+  rejectionReasons: string[];
+  errorIds: string[];
+}
+
+export interface VerificationRoundRecord {
+  roundNumber: number;
+  startedAt: number;
+  endedAt: number | null;
+  durationMs: number | null;
+  fromStep: string;
+  toStep: string | null;
+  inProgress: boolean;
+  sawDocUpload: boolean;
+  rejectionReasons: string[];
+  errorIds: string[];
+  /** True when start time came from SheerID's own timestamp rather than live observation */
+  startedFromApiTimestamp?: boolean;
+}
+
+export interface VerificationTraceState {
+  verificationId: string;
+  firstObservedAt: number;
+  lastObservedAt: number;
+  snapshots: VerificationSnapshot[];
+  rounds: VerificationRoundRecord[];
+}
+
+export type ReviewInferenceType =
+  | "auto_instant"
+  | "auto_rule"
+  | "auto_ml"
+  | "uncertain"
+  | "manual"
+  | "manual_queue"
+  | "posthoc_auto"
+  | "posthoc_manual"
+  | "pending_observing"
+  | "not_started";
+
+export type ConfidenceLevel = "极高" | "高" | "中高" | "中" | "低";
+
+export interface ReviewInferenceResult {
+  label: string;
+  type: ReviewInferenceType;
+  confidence: ConfidenceLevel;
+  reason: string;
+  durationMs: number | null;
+  durationText: string | null;
+  isPostHoc: boolean;
+}

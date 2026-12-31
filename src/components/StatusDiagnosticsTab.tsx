@@ -18,6 +18,8 @@ import {
 } from "lucide-react";
 import { CountryFlag } from "./CountryFlag";
 import { DiagnosticCard } from "./DiagnosticCard";
+import { ReviewModeBadge } from "./ReviewModeBadge";
+import { inferReviewMode } from "@/lib/review-inference";
 import { getCountryInfo, getStepInfo, formatTimestamp } from "@/lib/sheerid-dictionaries";
 import { parseBatchSheerIdInput, parseSheerIdInput } from "@/lib/sheerid-parser";
 import {
@@ -25,10 +27,15 @@ import {
   deleteHistoryItem,
   getOrRecordFirstTrackedAt,
   loadHistory,
+  recordVerificationObservation,
   updateHistoryNote,
   upsertHistoryRecord,
 } from "@/lib/storage";
-import type { StatusProxyResponse, TrackingHistoryItem } from "@/lib/sheerid-types";
+import type {
+  StatusProxyResponse,
+  TrackingHistoryItem,
+  VerificationTraceState,
+} from "@/lib/sheerid-types";
 
 interface StatusDiagnosticsTabProps {
   onJumpToProgramOrgs: (payload: { programId?: string | null; orgSearchUrl?: string | null }) => void;
@@ -41,6 +48,7 @@ interface BatchResultEntry {
   firstTrackedAt: number;
   loading: boolean;
   result: StatusProxyResponse | null;
+  trace: VerificationTraceState | null;
 }
 
 const POLL_INTERVAL_SEC = 30;
@@ -54,6 +62,7 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
   const [singleLoading, setSingleLoading] = useState(false);
   const [singleError, setSingleError] = useState<string | null>(null);
   const [singleResult, setSingleResult] = useState<StatusProxyResponse | null>(null);
+  const [singleTrace, setSingleTrace] = useState<VerificationTraceState | null>(null);
   const [singleFirstTrackedAt, setSingleFirstTrackedAt] = useState<number>(() => Date.now());
   const [singleSourceUrl, setSingleSourceUrl] = useState<string | null>(null);
   const [autoPoll, setAutoPoll] = useState(false);
@@ -137,7 +146,9 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
       };
 
       const res = await fetchStatusForItem(params.verificationId, params.programId);
+      const nextTrace = recordVerificationObservation(params.verificationId, res.data);
       setSingleResult(res);
+      setSingleTrace(nextTrace);
       setSingleLoading(false);
       setCountdown(POLL_INTERVAL_SEC);
 
@@ -213,6 +224,7 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
       firstTrackedAt: getOrRecordFirstTrackedAt(item.verificationId!),
       loading: true,
       result: null,
+      trace: null,
     }));
     setBatchEntries(initialEntries);
     setExpandedBatchIds({});
@@ -226,10 +238,11 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
         const index = cursor++;
         const entry = initialEntries[index];
         const res = await fetchStatusForItem(entry.verificationId, entry.programId);
+        const nextTrace = recordVerificationObservation(entry.verificationId, res.data);
 
         setBatchEntries((prev) =>
           prev.map((item, idx) =>
-            idx === index ? { ...item, loading: false, result: res } : item
+            idx === index ? { ...item, loading: false, result: res, trace: nextTrace } : item
           )
         );
 
@@ -467,6 +480,7 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
           <DiagnosticCard
             result={singleResult}
             firstTrackedAt={singleFirstTrackedAt}
+            trace={singleTrace}
             sourceUrl={singleSourceUrl}
             isRefreshing={singleLoading}
             autoPollEnabled={autoPoll}
@@ -536,6 +550,13 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
               const issueCount =
                 (entry.result?.data?.rejectionReasons?.length ?? 0) +
                 (entry.result?.data?.errorIds?.length ?? 0);
+              const batchInference = entry.result?.data
+                ? inferReviewMode(null, entry.result.data, {
+                    snapshots: entry.trace?.snapshots,
+                    rounds: entry.trace?.rounds,
+                    firstTrackedAt: entry.firstTrackedAt,
+                  })
+                : null;
 
               return (
                 <div
@@ -572,6 +593,9 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
                               <span className="font-mono">{country.code}</span>
                             </span>
                           )}
+                          {batchInference && (
+                            <ReviewModeBadge inference={batchInference} variant="pill" />
+                          )}
                           {issueCount > 0 && (
                             <span className="rounded-full bg-rose-100 px-2 py-0.5 text-[11px] font-semibold text-rose-700 dark:bg-rose-500/20 dark:text-rose-300">
                               {issueCount} 项错误/被拒
@@ -597,6 +621,7 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
                       <DiagnosticCard
                         result={entry.result}
                         firstTrackedAt={entry.firstTrackedAt}
+                        trace={entry.trace}
                         sourceUrl={entry.sourceUrl}
                         compact
                         onJumpToProgramOrgs={onJumpToProgramOrgs}
