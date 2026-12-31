@@ -405,7 +405,10 @@ export function computeNextTraceState(
 
   if (step === "pending") {
     if (!activeRound) {
-      const useApiStart = !prevSnap && apiUpdatedMs !== null && apiUpdatedMs <= nowMs;
+      const useApiStart =
+        apiUpdatedMs !== null &&
+        apiUpdatedMs <= nowMs &&
+        (prevUpdatedMs === null || apiUpdatedMs >= prevUpdatedMs);
       const startedAt = useApiStart ? apiUpdatedMs! : nowMs;
       trace.rounds.push({
         roundNumber: trace.rounds.length + 1,
@@ -421,6 +424,16 @@ export function computeNextTraceState(
         startedFromApiTimestamp: useApiStart,
       });
     } else {
+      // Self-heal legacy localStorage rounds that missed apiUpdatedMs on entry
+      if (
+        !activeRound.startedFromApiTimestamp &&
+        apiUpdatedMs !== null &&
+        apiUpdatedMs <= nowMs &&
+        apiUpdatedMs < activeRound.startedAt
+      ) {
+        activeRound.startedAt = apiUpdatedMs;
+        activeRound.startedFromApiTimestamp = true;
+      }
       activeRound.errorIds = errors;
     }
   } else if (activeRound) {

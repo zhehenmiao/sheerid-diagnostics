@@ -615,7 +615,9 @@ export function DiagnosticCard({
                       {bucket && bucket.durationMs !== null ? (
                         <span
                           title={
-                            bucket.source === "api_updated"
+                            bucket.includesSkippedGap
+                              ? "跨步骤间隔：包含填写信息与上传材料等前序全部耗时（期间未命中中间快照）"
+                              : bucket.source === "api_updated"
                               ? "基于官方 updated 时间差计算"
                               : "基于本地轮询观测时长计算"
                           }
@@ -633,12 +635,21 @@ export function DiagnosticCard({
                           <span>
                             {isReviewStep
                               ? `审 ${formatCompactDuration(bucket.durationMs)}`
+                              : bucket.includesSkippedGap
+                              ? `前序 ${formatCompactDuration(bucket.durationMs)}`
                               : formatCompactDuration(bucket.durationMs)}
                           </span>
                         </span>
+                      ) : bucket?.unobserved ? (
+                        <span
+                          title="两次查询间隔内已完成该步骤，未捕获到独立停留快照"
+                          className="text-[10px] text-zinc-400 dark:text-zinc-500"
+                        >
+                          未捕获
+                        </span>
                       ) : bucket?.skipped ? (
                         <span className="text-[10px] text-zinc-400 dark:text-zinc-600">
-                          已跳过
+                          未触发
                         </span>
                       ) : (
                         <span className="font-mono text-[10px] text-zinc-300 dark:text-zinc-700">
