@@ -410,22 +410,42 @@ export function DiagnosticCard({
     [auditHistory, reverseTimeline]
   );
 
-  const inferForAuditEvent = (event: AuditHistoryEvent) => {
-    // Non-review baseline events (e.g. initial observation at collectStudentPersonalInfo)
-    // must NOT inherit later rounds' review inference!
+  const getAuditEventStartMs = (event: AuditHistoryEvent, eventIdx: number): number => {
+    if (event.useApiUpdatedAsStart !== undefined) {
+      return event.useApiUpdatedAsStart && event.apiUpdatedMs !== null
+        ? event.apiUpdatedMs
+        : event.observedAt;
+    }
+    // Backwards-compatible fallback for older stored events without `useApiUpdatedAsStart`:
+    // only use apiUpdatedMs if it strictly increased vs the prior chronological event!
+    const prevChrono = eventIdx > 0 ? auditHistory[eventIdx - 1] : null;
+    const strictlyAdvanced =
+      event.apiUpdatedMs !== null &&
+      (prevChrono === null ||
+        prevChrono.apiUpdatedMs === null ||
+        event.apiUpdatedMs > prevChrono.apiUpdatedMs);
+    return strictlyAdvanced ? event.apiUpdatedMs! : event.observedAt;
+  };
+
+  const inferForAuditEvent = (event: AuditHistoryEvent, chronoIdx: number) => {
+    // Non-review baseline events or completed `submitted` milestones (whose outcome is shown in the next event)
+    // must NOT run review-mode inference (which would falsely produce 0s auto_rule!).
     if (
-      event.eventType === "initial_observed" &&
-      !event.inProgress &&
-      event.currentStep !== "pending" &&
-      event.currentStep !== "success" &&
-      event.currentStep !== "error"
+      (event.eventType === "initial_observed" &&
+        !event.inProgress &&
+        event.currentStep !== "pending" &&
+        event.currentStep !== "success" &&
+        event.currentStep !== "error") ||
+      (event.eventType === "submitted" && !event.inProgress) ||
+      event.eventType === "step_changed"
     ) {
       return null;
     }
 
+    const startMs = getAuditEventStartMs(event, chronoIdx);
     const syntheticRound: VerificationRoundRecord = {
       roundNumber: event.roundNumber,
-      startedAt: event.apiUpdatedMs ?? event.observedAt,
+      startedAt: startMs,
       endedAt: event.inProgress ? null : event.apiUpdatedMs ?? event.observedAt,
       durationMs: event.reviewDurationMs,
       fromStep: event.prevStep ?? event.currentStep,
@@ -1171,12 +1191,14 @@ export function DiagnosticCard({
             ) : (
               <div className="space-y-2.5">
                 {displayedAuditEvents.map((event) => {
-                  const eventInference = inferForAuditEvent(event);
+                  const chronoIdx = auditHistory.findIndex((e) => e.id === event.id);
+                  const eventInference = inferForAuditEvent(event, chronoIdx);
                   const isExpanded = Boolean(expandedSnapshotIds[event.id]);
                   const prevStepInfo = event.prevStep ? getStepInfo(event.prevStep) : null;
                   const curStepInfo = getStepInfo(event.currentStep);
+                  const eventStartMs = getAuditEventStartMs(event, chronoIdx);
                   const liveElapsed = event.inProgress
-                    ? Math.max(0, nowMs - (event.apiUpdatedMs ?? event.observedAt))
+                    ? Math.max(0, nowMs - eventStartMs)
                     : event.reviewDurationMs;
 
                   const eventToneBorder =
@@ -1256,7 +1278,9 @@ export function DiagnosticCard({
                           <ReviewModeBadge inference={eventInference} variant="round" />
                         ) : (
                           <span className="rounded-full border border-zinc-200 bg-zinc-100 px-2.5 py-0.5 text-[11px] font-medium text-zinc-500 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-400">
-                            尚未进入审核
+                            {event.eventType === "submitted"
+                              ? "已出结果（见下条）"
+                              : "尚未进入审核"}
                           </span>
                         )}
                       </div>
@@ -1281,9 +1305,9 @@ export function DiagnosticCard({
                             {event.durationSource === "api_updated"
                               ? "官方时间差"
                               : event.inProgress
-                              ? event.apiUpdatedMs
+                              ? eventStartMs === event.apiUpdatedMs
                                 ? "官方 updated 实时计时"
-                                : "本地实时计时"
+                                : "本地捕获实时计时"
                               : "本地观测差"}
                           </span>
                         )}

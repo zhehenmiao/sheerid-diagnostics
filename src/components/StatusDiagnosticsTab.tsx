@@ -1147,9 +1147,11 @@ export function StatusDiagnosticsTab({ onJumpToProgramOrgs }: StatusDiagnosticsT
                     savedTrace.rounds.length > 0
                       ? savedTrace.rounds[savedTrace.rounds.length - 1]
                       : null;
-                  if (lastRound && !lastRound.inProgress && lastRound.durationMs !== null) {
+                  if (lastRound && lastRound.inProgress) {
+                    historyTimingTag = `第${lastRound.roundNumber}轮审中`;
+                  } else if (lastRound && !lastRound.inProgress && lastRound.durationMs !== null) {
                     historyTimingTag = `审 ${formatCompactDuration(lastRound.durationMs)}`;
-                  } else {
+                  } else if (item.lastStep === "success" || item.lastStep === "error") {
                     const lastEv =
                       savedTrace.auditHistory && savedTrace.auditHistory.length > 0
                         ? savedTrace.auditHistory[savedTrace.auditHistory.length - 1]

@@ -159,6 +159,8 @@ export interface AuditHistoryEvent {
   errorIds: string[];
   reviewDurationMs: number | null;
   durationSource: "api_updated" | "local_observed" | null;
+  /** True only when apiUpdatedMs strictly advanced for this event and can be used as start clock */
+  useApiUpdatedAsStart?: boolean;
   inProgress?: boolean;
   sawDocUpload: boolean;
   rawPayload: VerificationRawResponse;

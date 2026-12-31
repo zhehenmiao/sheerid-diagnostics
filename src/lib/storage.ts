@@ -404,12 +404,15 @@ export function computeNextTraceState(
       : null;
 
   if (step === "pending") {
+    // Only trust SheerID's `updated` as this round's start timestamp if it STRICTLY advanced
+    // beyond the previous observation's `updated` (SheerID often freezes `updated` after Round 1!).
+    const apiUpdatedStrictlyAdvanced =
+      apiUpdatedMs !== null &&
+      apiUpdatedMs <= nowMs &&
+      (prevUpdatedMs === null || apiUpdatedMs > prevUpdatedMs);
+
     if (!activeRound) {
-      const useApiStart =
-        apiUpdatedMs !== null &&
-        apiUpdatedMs <= nowMs &&
-        (prevUpdatedMs === null || apiUpdatedMs >= prevUpdatedMs);
-      const startedAt = useApiStart ? apiUpdatedMs! : nowMs;
+      const startedAt = apiUpdatedStrictlyAdvanced ? apiUpdatedMs! : nowMs;
       trace.rounds.push({
         roundNumber: trace.rounds.length + 1,
         startedAt,
@@ -421,18 +424,42 @@ export function computeNextTraceState(
         sawDocUpload: true,
         rejectionReasons: [],
         errorIds: errors,
-        startedFromApiTimestamp: useApiStart,
+        startedFromApiTimestamp: apiUpdatedStrictlyAdvanced,
       });
     } else {
-      // Self-heal legacy localStorage rounds that missed apiUpdatedMs on entry
-      if (
+      // Auto-repair polluted Round 2+ activeRound whose startedAt accidentally reused an earlier round's frozen apiUpdatedMs
+      const priorRound =
+        trace.rounds.length > 1 ? trace.rounds[trace.rounds.length - 2] : null;
+      const pollutedByFrozenUpdated =
+        priorRound !== null &&
+        activeRound.startedFromApiTimestamp &&
+        activeRound.startedAt <= (priorRound.endedAt ?? priorRound.startedAt);
+
+      if (pollutedByFrozenUpdated) {
+        const repairTime =
+          prevEvent && prevEvent.currentStep === "pending" ? prevEvent.observedAt : nowMs;
+        activeRound.startedAt = repairTime;
+        activeRound.startedFromApiTimestamp = false;
+      } else if (
         !activeRound.startedFromApiTimestamp &&
+        trace.rounds.length === 1 &&
         apiUpdatedMs !== null &&
         apiUpdatedMs <= nowMs &&
-        apiUpdatedMs < activeRound.startedAt
+        apiUpdatedMs < activeRound.startedAt &&
+        (prevUpdatedMs === null || apiUpdatedMs >= prevUpdatedMs)
       ) {
-        activeRound.startedAt = apiUpdatedMs;
-        activeRound.startedFromApiTimestamp = true;
+        // Self-heal Round 1 only when apiUpdatedMs is genuinely Round 1's entry timestamp
+        const firstNonPendingUpdated = trace.snapshots.find(
+          (s) => s.step !== "pending" && s.apiUpdatedMs !== null
+        )?.apiUpdatedMs;
+        if (
+          firstNonPendingUpdated === undefined ||
+          firstNonPendingUpdated === null ||
+          apiUpdatedMs > firstNonPendingUpdated
+        ) {
+          activeRound.startedAt = apiUpdatedMs;
+          activeRound.startedFromApiTimestamp = true;
+        }
       }
       activeRound.errorIds = errors;
     }
@@ -627,6 +654,10 @@ export function computeNextTraceState(
       errorIds: errors,
       reviewDurationMs,
       durationSource,
+      useApiUpdatedAsStart:
+        apiUpdatedMs !== null &&
+        apiUpdatedMs <= nowMs &&
+        (prevUpdatedMs === null || apiUpdatedMs > prevUpdatedMs),
       inProgress,
       sawDocUpload,
       rawPayload: data,
